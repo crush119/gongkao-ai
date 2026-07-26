@@ -24,6 +24,21 @@
 
 ---
 
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/dashboard.png" alt="工作台"><br><div align="center"><b>工作台</b>·刷题概览与弱项追踪</div></td>
+    <td width="50%"><img src="docs/screenshots/mistakes.png" alt="错题本"><br><div align="center"><b>错题本</b>·按模块筛选与 AI 诊断</div></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/diagnosis.png" alt="AI 诊断"><br><div align="center"><b>AI 诊断</b>·错因归类与提分方案</div></td>
+    <td width="50%"><img src="docs/screenshots/extension.png" alt="Chrome 插件"><br><div align="center"><b>Chrome 插件</b>·粉笔错题一键同步</div></td>
+  </tr>
+</table>
+
+---
+
 ## 组成
 
 - `backend/` — FastAPI + SQLite + openai SDK（对接 NewAPI）
