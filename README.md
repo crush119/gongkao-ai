@@ -1,8 +1,28 @@
-# 考公 AI 智能提分系统 (GongKao AI Agent)
+<div align="center">
 
-私有部署的公考（行测/申论）错题诊断与智能提分系统。连接粉笔 Web 端获取做题历史，用 LLM 做错题归因、知识点梳理与秒杀技巧生成，并持续追踪弱项。
+<h1>考公 AI 智能提分系统</h1>
+<h3>GongKao AI Agent</h3>
 
-详细设计见 [project_spec.md](project_spec.md)。
+<p><b>私有部署的公考行测错题诊断与智能提分系统</b></p>
+
+<p>连接粉笔 Web 端获取做题历史，用 LLM 做错题归因、知识点梳理与秒杀技巧生成，并持续追踪弱项。</p>
+
+<p>
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="license">
+  <img src="https://img.shields.io/badge/python-3.9-3776AB?logo=python&logoColor=white" alt="python">
+  <img src="https://img.shields.io/badge/Next.js-App_Router-000000?logo=nextdotjs&logoColor=white" alt="nextjs">
+  <img src="https://img.shields.io/badge/FastAPI-backend-009688?logo=fastapi&logoColor=white" alt="fastapi">
+</p>
+
+<p>
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#技术要点">技术要点</a> ·
+  <a href="project_spec.md">设计文档</a>
+</p>
+
+</div>
+
+---
 
 ## 组成
 
