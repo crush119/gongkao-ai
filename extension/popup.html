@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>考公 AI 同步</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --fg: #0f172a;
+        --muted: #64748b;
+        --border: #e2e8f0;
+        --primary: #4f46e5;
+        --primary-fg: #ffffff;
+        --ok: #16a34a;
+        --err: #dc2626;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        width: 320px;
+        margin: 0;
+        padding: 16px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Microsoft YaHei", sans-serif;
+        color: var(--fg);
+        background: var(--bg);
+      }
+      h1 {
+        margin: 0 0 2px;
+        font-size: 15px;
+      }
+      .sub {
+        margin: 0 0 12px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 13px;
+        padding: 6px 0;
+      }
+      .row .val {
+        font-weight: 600;
+      }
+      .row .val.wrong {
+        color: var(--err);
+      }
+      label {
+        display: block;
+        font-size: 12px;
+        color: var(--muted);
+        margin: 10px 0 4px;
+      }
+      input[type="text"] {
+        width: 100%;
+        padding: 6px 8px;
+        font-size: 12px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+      }
+      .check {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        color: var(--fg);
+        margin: 10px 0;
+      }
+      button {
+        width: 100%;
+        padding: 9px;
+        margin-top: 6px;
+        font-size: 13px;
+        font-weight: 600;
+        border: none;
+        border-radius: 8px;
+        cursor: pointer;
+        background: var(--primary);
+        color: var(--primary-fg);
+      }
+      button.secondary {
+        background: transparent;
+        color: var(--muted);
+        border: 1px solid var(--border);
+        font-weight: 500;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+      .status {
+        margin-top: 10px;
+        font-size: 12px;
+        min-height: 16px;
+      }
+      .status.ok {
+        color: var(--ok);
+      }
+      .status.err {
+        color: var(--err);
+      }
+      .divider {
+        height: 1px;
+        background: var(--border);
+        margin: 12px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>考公 AI · 错题同步</h1>
+    <p class="sub">在粉笔练习解析页抓取错题并同步到本地错题本</p>
+
+    <div class="row">
+      <span>已捕获题目</span>
+      <span class="val" id="count">0</span>
+    </div>
+    <div class="row">
+      <span>其中错题</span>
+      <span class="val wrong" id="wrongCount">0</span>
+    </div>
+    <div class="row">
+      <span>最近更新</span>
+      <span class="val" id="updated">—</span>
+    </div>
+
+    <button id="refresh" class="secondary">重新抓取当前页</button>
+
+    <div class="divider"></div>
+
+    <label for="api">后端地址</label>
+    <input id="api" type="text" value="http://localhost:8002" />
+
+    <div class="check">
+      <input id="wrongOnly" type="checkbox" checked />
+      <label for="wrongOnly" style="margin: 0">只同步错题（需已抓到练习报告）</label>
+    </div>
+
+    <div class="check">
+      <input id="autoDiag" type="checkbox" />
+      <label for="autoDiag" style="margin: 0">同步后自动 AI 诊断错题</label>
+    </div>
+
+    <button id="sync">同步至 AI 错题本</button>
+    <div class="status" id="status"></div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "考公 AI 错题同步",
+  "version": "0.1.0",
+  "description": "在粉笔网练习历史/解析页抓取错题，一键同步到考公 AI 智能提分系统。",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": [
+    "*://*.fenbi.com/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "考公 AI 错题同步"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.fenbi.com/*"],
+      "js": ["injected.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": ["*://*.fenbi.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["injected.js"],
+      "matches": ["*://*.fenbi.com/*"]
+    }
+  ]
+}

@@ -1,0 +1,78 @@
+# 考公 AI 智能提分系统 (GongKao AI Agent)
+
+私有部署的公考（行测/申论）错题诊断与智能提分系统。连接粉笔 Web 端获取做题历史，用 LLM 做错题归因、知识点梳理与秒杀技巧生成，并持续追踪弱项。
+
+详细设计见 [project_spec.md](project_spec.md)。
+
+## 组成
+
+- `backend/` — FastAPI + SQLite + openai SDK（对接 NewAPI）
+- `frontend/` — Next.js (App Router) + Tailwind + shadcn 风格组件
+- `extension/` — Chrome MV3 插件，抓取粉笔错题并一键同步
+
+---
+
+## 快速开始
+
+### 1. 后端
+
+```bash
+cd backend
+python -m venv .venv
+# Windows (Git Bash)
+source .venv/Scripts/activate
+# macOS / Linux
+# source .venv/bin/activate
+
+pip install -r requirements.txt
+
+# 配置 LLM：复制 .env.example 为 .env 并填入 NewAPI 信息
+cp .env.example .env
+#   NEWAPI_BASE_URL=https://your-newapi-host/v1
+#   NEWAPI_API_KEY=sk-xxx
+#   MODEL_NAME=gpt-4o        # 或 deepseek-chat 等
+
+uvicorn app.main:app --reload --port 8000
+```
+
+- API 文档：http://localhost:8000/docs
+- 健康检查：http://localhost:8000/health
+- 首次启动自动建表，数据库文件 `gongkao.db` 生成在 `backend/` 下。
+
+> 未配置 `NEWAPI_API_KEY` 时，录入/同步仍可保存错题，但 AI 诊断会返回空字段或错误提示。
+
+### 2. 前端
+
+```bash
+cd frontend
+npm install
+# 如后端不在默认地址，改 .env.local 里的 NEXT_PUBLIC_API_BASE
+npm run dev
+```
+
+打开 http://localhost:3000
+
+页面：
+- **工作台** `/` — 今日/累计刷题、错题率趋势、最弱知识点、各模块表现
+- **错题本** `/mistakes` — 按模块筛选、查看/触发 AI 诊断
+- **录入/诊断** `/upload` — 粘贴文本或结构化录入，实时诊断
+
+### 3. Chrome 插件
+
+1. 打开 `chrome://extensions`，开启「开发者模式」。
+2. 「加载已解压的扩展程序」，选择 `extension/` 目录。
+3. 在粉笔网（fenbi.com）打开练习历史/解析页，插件会拦截接口并抓取错题。
+4. 点击插件图标 → 确认后端地址 → 「同步至 AI 错题本」。
+
+---
+
+## 技术要点
+
+- **LLM 客户端**（`llm_client.py`）统一走 OpenAI 兼容接口，`response_format=json_object` 不支持时自动降级，并对 ```json``` 代码块做容错解析。
+- **RAG**（`rag_service.py`）零依赖字符 bigram + Dice 系数检索本地 `knowledge_base.md`，抑制模型臆造公式；可平滑替换为 ChromaDB / FAISS。
+- **解析服务**（`parser_service.py`）兼容手动文本、OCR 文本与粉笔接口 JSON 的字段别名，答案统一归一化为大写字母。
+- **插件**采用「主世界拦截 fetch/XHR + 隔离世界 DOM 兜底」双策略，`document_start` 注入以确保早于页面请求。
+
+## 环境说明
+
+开发验证环境：Python 3.9、Node 24。`requirements.txt` 已针对 Windows + Python 3.9 锁定可用版本（`greenlet` 预编译轮子、`openai` 与 `httpx` 兼容版本）。

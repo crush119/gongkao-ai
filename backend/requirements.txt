@@ -1,0 +1,11 @@
+# 后端依赖 (Python 3.9+)
+# 说明：
+# - greenlet 需 >=3.2，旧版本在 Windows/py3.9 上无预编译 wheel 会触发本地编译失败
+# - openai 需 >=2.x，1.35 与新版 httpx 不兼容（proxies 参数已被移除）
+fastapi==0.111.0
+uvicorn[standard]==0.30.1
+sqlmodel==0.0.19
+pydantic-settings==2.3.4
+openai>=2.0.0
+python-multipart==0.0.9
+greenlet>=3.2.0
