@@ -1,22 +1,14 @@
-# 截图目录
+# 界面截图
 
-把项目截图放在这个目录里，然后在根目录 README.md 中用相对路径引用。
+截图来自当前前端和 Chrome 插件弹窗。题目、作答记录和诊断报告均为示例数据。
 
-## 命名建议
+| 界面 | 浅色 | 深色 |
+| --- | --- | --- |
+| 工作台 | [查看工作台](dashboard.png) | [查看深色工作台](dashboard-dark.png) |
+| 错题本 | [查看错题详情](mistakes.png) | [查看深色错题详情](mistakes-dark.png) |
+| 模块诊断 | [查看诊断报告](diagnosis.png) | [查看深色诊断报告](diagnosis-dark.png) |
+| Chrome 插件 | [查看同步弹窗](extension.png) | — |
 
-| 文件名 | 内容 |
-|--------|------|
-| `dashboard.png` | 工作台首页（刷题统计、趋势、最弱知识点） |
-| `mistakes.png`  | 错题本页面 |
-| `diagnosis.png` | AI 诊断结果 |
-| `extension.png` | Chrome 插件同步界面 |
+## 更新截图
 
-## 引用方式
-
-在 README.md 里写（相对路径，注意目录名不要有中文）：
-
-```markdown
-![工作台](docs/screenshots/dashboard.png)
-```
-
-图片建议宽度 1200px 左右、PNG 格式；截图前把含真实 API key 的设置页避开。
+更新网页截图时，请同时替换浅色和深色 PNG，保持两张图的页面状态和示例数据一致。提交前检查[首页预览](../../README.md#界面预览)，避免截入个人记录、账号或 API 密钥。

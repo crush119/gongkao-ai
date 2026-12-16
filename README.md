@@ -15,6 +15,7 @@
 </p>
 
 <p>
+  <a href="#界面预览">界面预览</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#技术要点">技术要点</a> ·
   <a href="project_spec.md">设计文档</a>
@@ -26,16 +27,35 @@
 
 ## 界面预览
 
+**工作台** · 查看近两周的刷题趋势、薄弱知识点和最近错题。以下截图均使用示例数据。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-dark.png">
+  <img src="docs/screenshots/dashboard.png" alt="工作台：每日答对与答错题量、知识点正确率和各模块表现" width="100%">
+</picture>
+
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/dashboard.png" alt="工作台"><br><div align="center"><b>工作台</b>·刷题概览与弱项追踪</div></td>
-    <td width="50%"><img src="docs/screenshots/mistakes.png" alt="错题本"><br><div align="center"><b>错题本</b>·按模块筛选与 AI 诊断</div></td>
+    <th width="50%">错题本 · 对照原题和单题诊断</th>
+    <th width="50%">模块诊断 · 从错因到一周训练计划</th>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/diagnosis.png" alt="AI 诊断"><br><div align="center"><b>AI 诊断</b>·错因归类与提分方案</div></td>
-    <td width="50%"><img src="docs/screenshots/extension.png" alt="Chrome 插件"><br><div align="center"><b>Chrome 插件</b>·粉笔错题一键同步</div></td>
+    <td valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mistakes-dark.png">
+        <img src="docs/screenshots/mistakes.png" alt="错题本：按题型查找错题，核对答案、官方解析与 AI 诊断" width="100%">
+      </picture>
+    </td>
+    <td valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/diagnosis-dark.png">
+        <img src="docs/screenshots/diagnosis.png" alt="数量关系综合诊断报告：知识盲区、错因分析、提升建议和一周训练计划" width="100%">
+      </picture>
+    </td>
   </tr>
 </table>
+
+[查看 Chrome 插件同步界面](#3-chrome-插件) · [查看全部浅色与深色截图](docs/screenshots/README.md)
 
 ---
 
@@ -100,6 +120,10 @@ npm run dev
 2. 「加载已解压的扩展程序」，选择 `extension/` 目录。
 3. 在粉笔网（fenbi.com）打开练习历史/解析页，插件会拦截接口并抓取错题。
 4. 点击插件图标 → 确认后端地址 → 「同步至 AI 错题本」。
+
+<p align="center">
+  <img src="docs/screenshots/extension.png" width="320" alt="Chrome 插件示例：40 道待同步作答中有 6 道错题，仅保存错题详情并统计全部已判定作答">
+</p>
 
 ---
 
