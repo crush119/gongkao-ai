@@ -1,41 +1,50 @@
-from sqlmodel import SQLModel, Session, create_engine
-from sqlalchemy import text, inspect
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import event
+from sqlalchemy.engine import Engine, make_url
+from sqlmodel import Session, create_engine
+from sqlmodel.pool import StaticPool
 
 from app.core.config import settings
 
-# check_same_thread=False needed for SQLite with FastAPI's threadpool
-connect_args = (
-    {"check_same_thread": False}
-    if settings.DATABASE_URL.startswith("sqlite")
-    else {}
-)
-
-engine = create_engine(settings.DATABASE_URL, echo=False, connect_args=connect_args)
+ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 
 
-def _migrate_add_columns() -> None:
-    """Add new columns to existing tables (safe, idempotent)."""
-    with engine.connect() as conn:
-        inspector = inspect(engine)
-        # diagnosis 表新增 correct_reasoning 列
-        if "diagnosis" in inspector.get_table_names():
-            cols = [c["name"] for c in inspector.get_columns("diagnosis")]
-            if "correct_reasoning" not in cols:
-                conn.execute(
-                    text("ALTER TABLE diagnosis ADD COLUMN correct_reasoning TEXT")
-                )
-                conn.commit()
+def _configure_sqlite(connection, _record) -> None:
+    cursor = connection.cursor()
+    try:
+        cursor.execute("PRAGMA busy_timeout = 5000")
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.execute("PRAGMA journal_mode = WAL")
+    finally:
+        cursor.close()
+
+
+def make_engine(url: str) -> Engine:
+    db = make_url(url)
+    if db.get_backend_name() != "sqlite":
+        return create_engine(url)
+
+    # An in-memory database must share one connection across FastAPI threads.
+    options = {"poolclass": StaticPool} if db.database in (None, "", ":memory:") else {}
+    result = create_engine(url, connect_args={"check_same_thread": False}, **options)
+    event.listen(result, "connect", _configure_sqlite)
+    return result
+
+
+engine = make_engine(settings.DATABASE_URL)
 
 
 def init_db() -> None:
-    """Create all tables. Import models so they register on SQLModel.metadata."""
-    from app.db import models  # noqa: F401
-
-    SQLModel.metadata.create_all(engine)
-    _migrate_add_columns()
+    """Upgrade both new and unversioned databases using the app's actual connection."""
+    config = Config(str(ALEMBIC_INI))
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
 
 
 def get_session():
-    """FastAPI dependency yielding a DB session."""
     with Session(engine) as session:
         yield session

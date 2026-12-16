@@ -1,210 +1,176 @@
-"""LLM 客户端封装。
-
-使用 httpx 直接调用 OpenAI 兼容接口（绕过 openai SDK，
-避免某些中转平台的 Cloudflare 防火墙拦截 SDK 的 TLS 指纹）。
-默认使用流式请求（stream=true），避免 Cloudflare 524 超时。
-所有对大模型的调用都应经过这里，方便统一处理超时、重试与 JSON 解析。
-"""
+"""复用异步连接池调用 OpenAI 兼容服务。"""
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import Any
+from typing import Any, Union
 
+import httpcore
 import httpx
 
 from app.core.config import settings
-from app.services.config_service import get_effective_config
+from app.services.config_service import EffectiveConfig, ModelConfigForLLM
+from app.services.model_security import InvalidConfig, ModelTransport, validate_base_url
+
+Config = Union[EffectiveConfig, ModelConfigForLLM]
+
+
+def safe_error_message(exc: Exception) -> str:
+    """不把请求地址、密钥、模型原始响应或内部异常参数返回给用户。"""
+    if isinstance(exc, InvalidConfig):
+        return str(exc)
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        hint = {
+            401: "请检查 API Key", 403: "请检查模型访问权限",
+            404: "请检查模型地址和名称", 429: "请求过于频繁，请稍后重试",
+        }.get(status, "请稍后重试或检查模型配置")
+        return f"模型服务返回 HTTP {status}，{hint}"
+    if isinstance(exc, (httpx.TimeoutException, httpcore.TimeoutException, asyncio.TimeoutError, TimeoutError)):
+        return "模型服务响应超时"
+    if isinstance(exc, (httpx.RequestError, httpcore.NetworkError, OSError)):
+        return "无法连接模型服务，请检查地址与网络"
+    return "模型调用失败或响应格式不正确"
 
 
 def _ensure_v1(base_url: str) -> str:
-    """确保 base_url 以 /v1 结尾，兼容用户只填域名的情况。"""
-    url = base_url.rstrip("/")
-    if not url.endswith("/v1"):
-        url += "/v1"
-    return url
+    url = validate_base_url(base_url)
+    return url if url.endswith("/v1") else f"{url}/v1"
+
+
+def _format_unsupported(response: httpx.Response) -> bool:
+    if response.status_code not in (400, 422):
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and error.get("param") == "response_format":
+        return True
+    reason = response.text.lower()
+    return "response_format" in reason and any(
+        word in reason for word in (
+            "not supported", "unsupported", "does not support", "unknown", "unrecognized",
+            "invalid", "not permitted", "not allowed", "不支持", "无效",
+        )
+    )
+
+
+async def _read_chat(response: httpx.Response) -> str:
+    # 部分兼容服务忽略 stream=true，直接返回一个完整的 JSON 响应。
+    if "application/json" in response.headers.get("content-type", "").lower():
+        await response.aread()
+        content = response.json()["choices"][0]["message"]["content"]
+    else:
+        parts = []
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            text = line[5:].strip()
+            if text == "[DONE]":
+                break
+            if not text:
+                continue
+            chunk = json.loads(text)
+            if "error" in chunk:
+                raise ValueError("模型流式响应异常")
+            if choices := chunk.get("choices"):
+                delta = choices[0].get("delta") or {}
+                if delta.get("content"):
+                    parts.append(delta["content"])
+        content = "".join(parts)
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("模型返回内容为空")
+    return content
 
 
 class LLMClient:
-    """对 OpenAI 兼容接口的轻量封装（直接使用 httpx，不经过 openai SDK）。
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
+        self._transport = transport
+        self._http: httpx.AsyncClient | None = None
+        self._slots: asyncio.Semaphore | None = None
 
-    每次调用时读取「有效配置」（优先数据库，回退 .env），
-    这样在前端「设置」页改了 base_url / api_key / model 后立即生效，
-    无需重启后端。
-    """
+    def _open(self) -> None:
+        if self._http is None:
+            self._slots = asyncio.Semaphore(settings.LLM_MAX_CONCURRENCY)
+            self._http = httpx.AsyncClient(
+                transport=self._transport or ModelTransport(), follow_redirects=False, trust_env=False,
+            )
 
-    def _get_config(self) -> tuple[str, str, str]:
-        """返回 (base_url, api_key, model_name)。"""
-        cfg = get_effective_config()
-        return _ensure_v1(cfg.base_url), cfg.api_key, cfg.model_name
+    async def aclose(self) -> None:
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+            self._slots = None
 
-    @property
-    def model(self) -> str:
-        """当前生效的模型名（供落库记录 model_used 用）。"""
-        return get_effective_config().model_name
+    async def _send(self, url: httpx.URL, api_key: str, payload: dict | None, timeout: float):
+        async with self._http.stream(
+            "POST" if payload is not None else "GET", url,
+            headers={"Authorization": f"Bearer {api_key}"}, json=payload, timeout=timeout,
+        ) as response:
+            if not response.is_success:
+                await response.aread()
+                response.raise_for_status()
+            if payload is not None:
+                return await _read_chat(response)
+            await response.aread()
+            return response.json()
 
-    def list_models(self) -> list[str]:
-        """拉取 NewAPI 端可用的模型列表（OpenAI 兼容 /models 接口）。"""
-        base_url, api_key, _ = self._get_config()
-        url = f"{base_url}/models"
-        headers = {"Authorization": f"Bearer {api_key}"}
-        resp = httpx.get(url, headers=headers, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-        models_list = data.get("data", [])
-        if isinstance(models_list, list):
-            ids = [m["id"] for m in models_list if isinstance(m, dict) and "id" in m]
-        else:
-            ids = []
-        return sorted(set(ids))
-
-    def _chat_stream(
-        self,
-        url: str,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-        timeout: float,
-    ) -> str:
-        """使用 SSE 流式请求获取完整回复，避免 Cloudflare 524 超时。"""
-        stream_payload = {**payload, "stream": True}  # 不修改原 payload
-        content_parts: list[str] = []
-
-        with httpx.stream(
-            "POST", url, headers=headers, json=stream_payload, timeout=timeout
-        ) as resp:
-            resp.raise_for_status()
-            for line in resp.iter_lines():
-                # SSE 格式: data: {...}
-                if not line.startswith("data: "):
+    async def _request(self, config: Config, path: str, payload: dict | None, timeout: float):
+        if not config.api_key or config.api_key.startswith("sk-your-key"):
+            raise InvalidConfig("请先配置 API Key")
+        url = httpx.URL(f"{_ensure_v1(config.base_url)}/{path}")
+        self._open()
+        retries = 0
+        while True:
+            try:
+                async with self._slots:
+                    return await asyncio.wait_for(
+                        self._send(url, config.api_key, payload, timeout), timeout=timeout,
+                    )
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if payload and "response_format" in payload and _format_unsupported(exc.response):
+                    payload = {k: v for k, v in payload.items() if k != "response_format"}
                     continue
-                data_str = line[len("data: "):]
-                if data_str.strip() == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                    delta = chunk.get("choices", [{}])[0].get("delta", {})
-                    text = delta.get("content") or ""
-                    if text:
-                        content_parts.append(text)
-                except (json.JSONDecodeError, IndexError, KeyError):
-                    continue
+                if retries >= 2 or not (status == 429 or 500 <= status < 600):
+                    raise
+                await asyncio.sleep(0.5 * (2 ** retries))
+                retries += 1
 
-        return "".join(content_parts)
+    async def list_models(self, config: Config) -> list[str]:
+        data = await self._request(config, "models", None, min(15, settings.LLM_TIMEOUT))
+        return sorted({
+            row["id"] for row in data.get("data", [])
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        })
 
-    def _do_chat(
-        self,
-        base_url: str,
-        api_key: str,
-        model: str,
-        system_prompt: str,
-        user_prompt: str,
-        *,
-        temperature: float = 0.3,
-        force_json: bool = True,
-        timeout_override: float | None = None,
+    async def chat(
+        self, config: Config, system_prompt: str, user_prompt: str, *,
+        temperature: float = 0.3, force_json: bool = True, timeout_override: float | None = None,
     ) -> str:
-        """核心对话逻辑（流式优先 + 多级降级）。"""
-        url = f"{_ensure_v1(base_url)}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-
         payload: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
+            "model": config.model_name, "stream": True, "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
         }
         if force_json:
             payload["response_format"] = {"type": "json_object"}
+        timeout = settings.LLM_TIMEOUT if timeout_override is None else timeout_override
+        return await self._request(config, "chat/completions", payload, timeout)
 
-        timeout = timeout_override or max(settings.LLM_TIMEOUT, 300.0)
-
-        try:
-            return self._chat_stream(url, headers, payload, timeout)
-        except (httpx.HTTPStatusError, httpx.RequestError):
-            # 降级 1: 去掉 response_format，仍用流式
-            payload_no_fmt = {
-                k: v for k, v in payload.items() if k != "response_format"
-            }
-            try:
-                return self._chat_stream(url, headers, payload_no_fmt, timeout)
-            except (httpx.HTTPStatusError, httpx.RequestError):
-                # 降级 2: 非流式、无 response_format
-                try:
-                    resp = httpx.post(
-                        url, headers=headers, json=payload_no_fmt, timeout=timeout
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-                    return data["choices"][0]["message"]["content"] or ""
-                except (httpx.HTTPStatusError, httpx.RequestError):
-                    if not force_json:
-                        raise
-                    # 降级 3: 非流式、带 response_format
-                    resp = httpx.post(
-                        url, headers=headers, json=payload, timeout=timeout
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-                    return data["choices"][0]["message"]["content"] or ""
-
-    def chat(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        *,
-        temperature: float = 0.3,
-        force_json: bool = True,
-        timeout_override: float | None = None,
+    async def chat_with_config(
+        self, config: ModelConfigForLLM, system_prompt: str, user_prompt: str, **kwargs,
     ) -> str:
-        """使用默认配置发送对话请求。"""
-        base_url, api_key, model = self._get_config()
-        return self._do_chat(
-            base_url, api_key, model,
-            system_prompt, user_prompt,
-            temperature=temperature,
-            force_json=force_json,
-            timeout_override=timeout_override,
-        )
+        return await self.chat(config, system_prompt, user_prompt, **kwargs)
 
-    def chat_with_config(
-        self,
-        config,
-        system_prompt: str,
-        user_prompt: str,
-        *,
-        temperature: float = 0.3,
-        force_json: bool = True,
-        timeout_override: float | None = None,
-    ) -> str:
-        """使用指定的 ModelConfigForLLM 配置发送对话请求。"""
-        return self._do_chat(
-            config.base_url, config.api_key, config.model_name,
-            system_prompt, user_prompt,
-            temperature=temperature,
-            force_json=force_json,
-            timeout_override=timeout_override,
-        )
-
-    def chat_json(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        *,
-        temperature: float = 0.3,
+    async def chat_json(
+        self, config: Config, system_prompt: str, user_prompt: str, *, temperature: float = 0.3,
     ) -> dict[str, Any]:
-        """发送请求并将回复解析为 JSON 对象。
-
-        对模型可能输出的 ```json ... ``` 代码块做了容错处理。
-        """
-        raw = self.chat(
-            system_prompt, user_prompt, temperature=temperature, force_json=True
-        )
+        raw = await self.chat(config, system_prompt, user_prompt, temperature=temperature)
         return _extract_json(raw)
 
 

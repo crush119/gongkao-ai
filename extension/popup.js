@@ -1,175 +1,124 @@
-// popup.js —— 展示已捕获数量、触发抓取、把数据 POST 到后端 /api/questions/sync。
+"use strict";
 
 const $ = (id) => document.getElementById(id);
-
-const API_KEY = "gk_api_base";
-const AUTO_KEY = "gk_auto_diagnose";
-const WRONG_ONLY_KEY = "gk_wrong_only";
-
-// 只统计做错的题（is_correct === false）。is_correct 为 undefined 表示
-// 尚未拿到对错（可能只抓到解析、还没抓报告），这类不计入错题数。
-function wrongOnly(items) {
-  return items.filter((q) => q.is_correct === false);
-}
-
-// ---- 初始化：读取已捕获数据与用户配置 ----
-async function init() {
-  const store = await chrome.storage.local.get([
-    "gk_captured",
-    "gk_updated",
-    API_KEY,
-    AUTO_KEY,
-    WRONG_ONLY_KEY,
-  ]);
-
-  renderCount(store.gk_captured || []);
-  renderUpdated(store.gk_updated);
-
-  // 存储里若是旧端口（8000/8001），自动纠正为 HTML 里的当前默认端口，
-  // 避免因历史配置一直打到已失效的端口而同步失败。
-  if (store[API_KEY]) {
-    const saved = String(store[API_KEY]);
-    if (/:800[01]/.test(saved)) {
-      // 保留默认值（HTML 里的 8010），并清掉旧存储
-      chrome.storage.local.remove(API_KEY);
-    } else {
-      $("api").value = saved;
-    }
-  }
-  $("autoDiag").checked = Boolean(store[AUTO_KEY]);
-  // 默认只同步错题（未设置过时默认勾选）
-  $("wrongOnly").checked = store[WRONG_ONLY_KEY] !== false;
-}
-
-function renderCount(items) {
-  const wrong = wrongOnly(items).length;
-  $("count").textContent = String(items.length);
-  if ($("wrongCount")) $("wrongCount").textContent = String(wrong);
-  // 有题即可同步（具体发多少由「只同步错题」开关决定）
-  $("sync").disabled = items.length === 0;
-}
-
-function renderUpdated(ts) {
-  if (!ts) {
-    $("updated").textContent = "—";
-    return;
-  }
-  const d = new Date(ts);
-  $("updated").textContent = d.toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+let busy = false;
 
 function setStatus(msg, kind = "") {
-  const el = $("status");
-  el.textContent = msg;
-  el.className = "status" + (kind ? " " + kind : "");
+  $("status").textContent = msg;
+  $("status").className = "status " + kind;
 }
 
-// ---- 重新抓取：向当前标签页 content script 发 collect 指令 ----
+async function worker(message) {
+  const result = await chrome.runtime.sendMessage(message);
+  if (!result?.ok) throw new Error(result?.error || "无法读取待同步数据");
+  return result.entries;
+}
+
+async function renderQueue() {
+  const entries = await worker({ action: "pending" });
+  const attempts = entries.flatMap(({ batch }) => batch.attempts || batch.items);
+  const missing = entries.reduce((sum, { batch }) =>
+    sum + Math.max(0, (batch.attempts?.length || 0) - batch.items.length), 0);
+  $("count").textContent = String(attempts.length);
+  $("wrongCount").textContent = String(attempts.filter((q) => q.is_correct === false).length);
+  $("missing").textContent = missing ? `${missing} 道尚缺题目详情，当前仅同步作答统计` : "";
+  const updated = Math.max(0, ...entries.map((entry) => entry.updated));
+  $("updated").textContent = updated
+    ? new Date(updated).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
+    : "—";
+  $("sync").disabled = busy || entries.length === 0;
+}
+
+async function init() {
+  const store = await chrome.storage.local.get(["gk_api_base", "gk_auto_diagnose", "gk_wrong_only"]);
+  if (store.gk_api_base) $("api").value = store.gk_api_base;
+  $("autoDiag").checked = Boolean(store.gk_auto_diagnose);
+  $("wrongOnly").checked = store.gk_wrong_only !== false;
+  await renderQueue();
+}
+
 async function refresh() {
-  setStatus("正在抓取…");
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !/fenbi\.com/.test(tab.url || "")) {
-    setStatus("请在粉笔网（fenbi.com）解析页使用", "err");
-    return;
+  if (!tab?.url || !/(^|\.)fenbi\.com$/i.test(new URL(tab.url).hostname)) {
+    throw new Error("请在粉笔练习报告页使用");
   }
-  try {
-    const resp = await chrome.tabs.sendMessage(tab.id, { action: "collect" });
-    if (resp && resp.ok) {
-      const items = resp.items || [];
-      // 合并进 storage（content script 也会写，这里以返回为准覆盖计数）
-      await chrome.storage.local.set({
-        gk_captured: items,
-        gk_updated: Date.now(),
-      });
-      renderCount(items);
-      renderUpdated(Date.now());
-      setStatus(
-        items.length
-          ? `已抓取 ${items.length} 道题`
-          : "未抓到数据，请确认已打开解析页并滚动加载",
-        items.length ? "ok" : "err"
-      );
-    } else {
-      setStatus("抓取失败，请刷新页面后重试", "err");
-    }
-  } catch (e) {
-    setStatus("无法连接页面脚本，请刷新粉笔页面", "err");
+  const result = await chrome.tabs.sendMessage(tab.id, { action: "collect" }, { frameId: 0 });
+  if (!result?.ok) {
+    throw new Error(result?.error || "请等待题目和作答报告加载完毕");
   }
+  setStatus("当前练习已加入待同步列表", "ok");
 }
 
-// ---- 同步：POST 到后端 ----
+function payloadFor(batch, onlyWrong, autoDiagnose) {
+  const attempts = batch.attempts || batch.items
+    .filter((q) => typeof q.is_correct === "boolean")
+    .map(({ question_id, module, is_correct, time_spent }) =>
+      ({ question_id, module, is_correct, time_spent }));
+  const items = onlyWrong ? batch.items.filter((q) => q.is_correct === false) : batch.items;
+  return { ...batch, items, attempts, auto_diagnose: autoDiagnose };
+}
+
 async function sync() {
   const base = $("api").value.trim().replace(/\/$/, "");
-  const autoDiagnose = $("autoDiag").checked;
-  const onlyWrong = $("wrongOnly").checked;
-
+  const auto = $("autoDiag").checked;
+  const wrongOnly = $("wrongOnly").checked;
   await chrome.storage.local.set({
-    [API_KEY]: base,
-    [AUTO_KEY]: autoDiagnose,
-    [WRONG_ONLY_KEY]: onlyWrong,
+    gk_api_base: base, gk_auto_diagnose: auto, gk_wrong_only: wrongOnly,
   });
-
-  const store = await chrome.storage.local.get([
-    "gk_captured",
-    "gk_keypoint_stats",
-  ]);
-  const all = store.gk_captured || [];
-  const keypointStats = store.gk_keypoint_stats || [];
-  // 按开关决定同步范围：只发错题 or 全部
-  const items = onlyWrong ? wrongOnly(all) : all;
-
-  if (all.length === 0 && keypointStats.length === 0) {
-    setStatus("没有可同步的数据", "err");
-    return;
-  }
-  // 即使没有错题，只要有知识点统计（弱项雷达数据）也值得同步
-  if (items.length === 0 && keypointStats.length === 0) {
-    setStatus(
-      "没有已判定的错题。可能只抓到了解析、还没抓到练习报告（含对错）。",
-      "err"
-    );
-    return;
-  }
-
-  $("sync").disabled = true;
-  setStatus(
-    items.length
-      ? `正在同步 ${items.length} 道题…`
-      : `正在同步 ${keypointStats.length} 项知识点统计…`
-  );
-
-  try {
-    const res = await fetch(`${base}/api/questions/sync`, {
+  const entries = await worker({ action: "pending" });
+  let saved = 0, skipped = 0, diagnosed = 0, failed = 0, done = 0;
+  for (const { batch, revision } of entries) {
+    const payload = payloadFor(batch, wrongOnly, auto);
+    if (!payload.items.length && !payload.attempts.length && !payload.keypoint_stats.length) {
+      continue;
+    }
+    setStatus(`正在同步第 ${done + 1} 份练习，共 ${entries.length} 份…`);
+    const response = await fetch(base + "/api/questions/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        items,
-        keypoint_stats: keypointStats,
-        auto_diagnose: autoDiagnose,
-      }),
+      body: JSON.stringify(payload),
     });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    if (data.report_id !== batch.report_id || data.accepted_attempts !== payload.attempts.length) {
+      throw new Error("后端未确认报告或作答数量，请检查后端版本");
     }
-    const data = await res.json();
-    setStatus(
-      `完成：新增 ${data.saved}，跳过 ${data.skipped}，诊断 ${data.diagnosed}`,
-      "ok"
-    );
-    // 同步成功后清空本地缓存（题目与知识点统计），避免重复累加
-    await chrome.storage.local.set({ gk_captured: [], gk_keypoint_stats: [] });
-    renderCount([]);
-  } catch (e) {
-    setStatus(`同步失败：${e.message}（后端是否已启动？）`, "err");
+    if (data.received !== payload.items.length || data.saved + data.skipped !== data.received) {
+      throw new Error("后端未确认本次同步");
+    }
+    await worker({ action: "ack", report_id: batch.report_id, revision });
+    saved += data.saved;
+    skipped += data.skipped;
+    diagnosed += data.diagnosed;
+    failed += data.diagnosis_failed || 0;
+    done++;
+  }
+  if (!done) throw new Error("没有已判定的作答，请打开练习报告后重新抓取");
+  const summary = `同步 ${done} 份练习，新增 ${saved}，跳过 ${skipped}，诊断 ${diagnosed}`;
+  setStatus(failed ? summary + `，${failed} 道诊断失败，可在错题本重试` : summary,
+    failed ? "err" : "ok");
+}
+
+async function run(action) {
+  if (busy) return;
+  busy = true;
+  $("sync").disabled = $("refresh").disabled = true;
+  try {
+    await action();
+  } catch (error) {
+    setStatus(`操作失败，${error.message}。未确认的练习会保留。`, "err");
   } finally {
-    $("sync").disabled = false;
+    busy = false;
+    $("refresh").disabled = false;
+    await renderQueue().catch((error) => setStatus(error.message, "err"));
   }
 }
 
-$("refresh").addEventListener("click", refresh);
-$("sync").addEventListener("click", sync);
-
-init();
+$("refresh").addEventListener("click", () => run(refresh));
+$("sync").addEventListener("click", () => run(sync));
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && !busy && Object.keys(changes).some((k) => k.startsWith("gk_batch:"))) {
+    renderQueue().catch((error) => setStatus(error.message, "err"));
+  }
+});
+init().catch((error) => setStatus(error.message, "err"));

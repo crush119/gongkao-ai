@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-15T13:15:45Z",
+  "title": "Design System: 考公 AI · 青墨书页",
+  "extensions": {
+    "shadows": [
+      {
+        "name": "paper-md",
+        "value": "0 4px 16px -4px hsl(var(--foreground) / 0.08)",
+        "purpose": "确认对话框"
+      }
+    ],
+    "motion": [
+      {
+        "name": "state",
+        "value": "150ms ease-out",
+        "purpose": "按钮、导航及开关状态变化"
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "sm",
+        "value": "640px"
+      },
+      {
+        "name": "md",
+        "value": "768px"
+      },
+      {
+        "name": "sidebar",
+        "value": "960px"
+      },
+      {
+        "name": "lg",
+        "value": "1024px"
+      },
+      {
+        "name": "xl",
+        "value": "1280px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "主操作",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "发起录入、保存或诊断。",
+      "html": "<button type=\"button\" class=\"primary\">开始诊断</button>",
+      "css": ".primary { background:hsl(166 48% 24%); color:#FAF8F0; border:none; border-radius:6px; padding:8px 16px; min-height:40px; font:500 14px system-ui; }"
+    },
+    {
+      "name": "底部导航",
+      "kind": "nav",
+      "description": "手机端固定五项主导航。",
+      "html": "<nav aria-label=\"主导航\"><a href=\"/\" aria-current=\"page\">工作台</a><a href=\"/mistakes\">错题本</a><a href=\"/diagnosis\">模块诊断</a><a href=\"/upload\">录入诊断</a><a href=\"/settings\">模型设置</a></nav>",
+      "css": "nav {display:grid; grid-template-columns:repeat(5,1fr); border-top:1px solid hsl(46 20% 83%); padding-bottom:env(safe-area-inset-bottom); background:#FAF8F0; } a {text-align:center; text-decoration:none; color:hsl(113 4% 39%); font:12px/64px system-ui} [aria-current] {color:hsl(166 48% 24%)}"
+    }
+  ]
+}

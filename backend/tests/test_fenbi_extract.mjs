@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import createQuestionMerger from "../../extension/question-merger.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const sample = JSON.parse(
@@ -161,22 +162,6 @@ function guessModule(exerciseName, q) {
   return { module: toStandardModule(hint), subType };
 }
 
-// 跨接口合并：题目先到、作答后到，按 id 回填并判对错
-function simulateMerge(items, answers) {
-  const map = new Map();
-  for (const it of items) map.set(String(it.id), { ...it });
-  for (const [id, letters] of Object.entries(answers)) {
-    const item = map.get(String(id));
-    if (item) {
-      item.user_answer = letters;
-      if (item.correct_answer && item.user_answer) {
-        item.is_correct = item.correct_answer === item.user_answer;
-      }
-    }
-  }
-  return [...map.values()];
-}
-
 // ---- 运行 ----
 const exerciseName = sample.name;
 let pass = 0;
@@ -242,7 +227,10 @@ const answers = {
   [sample.solutions[0].id]: q0Wrong,
   [sample.solutions[1].id]: choiceToLetters(sample.solutions[1].correctAnswer),
 };
-const merged = simulateMerge(items, answers);
+const answerMerger = createQuestionMerger();
+answerMerger.mergeCaptured(items);
+answerMerger.mergeCaptured([], answers);
+const merged = answerMerger.list();
 const q1 = merged.find((m) => m.id === sample.solutions[0].id);
 const q2 = merged.find((m) => m.id === sample.solutions[1].id);
 check("第1题回填作答", q1.user_answer, q0Wrong);
@@ -296,11 +284,11 @@ const items2 = sample.solutions.map((q) => ({
   correct_answer: choiceToLetters(q.correctAnswer),
 }));
 // 用 globalId 把报告对错回填到题目
-for (const it of items2) {
-  if (it.globalId in correctness) it.is_correct = correctness[it.globalId];
-}
-const houmu = items2.find((m) => m.globalId === "3_1_houmu");
-const houn8 = items2.find((m) => m.globalId === "3_1_houn8");
+const reportMerger = createQuestionMerger();
+reportMerger.mergeCaptured(items2);
+reportMerger.mergeCaptured([], {}, correctness);
+const houmu = reportMerger.list().find((m) => m.globalId === "3_1_houmu");
+const houn8 = reportMerger.list().find((m) => m.globalId === "3_1_houn8");
 check("样本题1(houmu)回填为做对", houmu.is_correct, true);
 check("样本题2(houn8)回填为做对", houn8.is_correct, true);
 

@@ -7,11 +7,19 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import Any
+import logging
+from typing import Any, Callable, Optional
 
-from app.services.llm_client import llm_client
-from app.services.rag_service import rag_retriever
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from app.core.config import settings
+from app.services.config_service import EffectiveConfig, ModelConfigForLLM
+from app.services.llm_client import _extract_json, llm_client
+from app.services.rag_service import _resolve_kb_path, load_module_skills_text, rag_retriever
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """你是一位拥有10年经验的公考（行测与申论）顶级名师。
 请针对用户提供的错题，输出一份 JSON 格式的精准诊断报告。
@@ -67,24 +75,52 @@ def _build_user_prompt(question: dict[str, Any], rag_context: str, custom_prompt
     return "\n".join(parts)
 
 
-# 诊断结果的必需字段，缺失时用空串兜底
-_DIAGNOSIS_FIELDS = (
-    "module",
-    "knowledge_point",
-    "error_reason",
-    "correct_reasoning",
-    "core_concept",
-    "shortcut_skills",
-    "action_advice",
-)
+class InvalidDiagnosisError(ValueError):
+    """模型请求成功，但报告不可用。"""
 
 
-def _normalize(result: dict[str, Any]) -> dict[str, Any]:
-    return {field: (result.get(field) or "") for field in _DIAGNOSIS_FIELDS}
+class _Report(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, str_min_length=1)
 
 
-def diagnose_question(
+class _QuestionReport(_Report):
+    module: str
+    knowledge_point: str
+    error_reason: str
+    correct_reasoning: str
+    core_concept: str
+    shortcut_skills: str
+    action_advice: str
+
+
+class _ModuleReport(_Report):
+    summary: str
+    knowledge_gaps: list[str] = Field(default_factory=list)
+    error_patterns: list[str] = Field(default_factory=list)
+    improvement_plan: list[str] = Field(default_factory=list)
+    weekly_schedule: list[str] = Field(default_factory=list)
+
+
+class _WeaknessReport(_Report):
+    summary: str
+    weakest_modules: list[str]
+    weekly_plan: list[str]
+
+
+def _parse_report(raw: str, schema: type[BaseModel]) -> dict[str, Any]:
+    """只允许通过校验的报告字段进入存储和响应，模型元数据由调用方添加。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise InvalidDiagnosisError("模型没有返回诊断内容，请重试。")
+    try:
+        return schema.model_validate(_extract_json(raw)).model_dump()
+    except (json.JSONDecodeError, ValidationError) as exc:
+        raise InvalidDiagnosisError("模型返回的诊断内容不完整或格式有误，请重试。") from exc
+
+
+async def diagnose_question(
     question: dict[str, Any],
+    *,
+    cfg: EffectiveConfig,
     use_rag: bool = True,
     custom_prompt: str = "",
 ) -> dict[str, Any]:
@@ -95,7 +131,7 @@ def diagnose_question(
         use_rag: 是否使用知识库检索
         custom_prompt: 用户自定义的诊断提示词（如博主解题框架）
 
-    返回字典包含 _DIAGNOSIS_FIELDS 中的字段，另加：
+    返回字典包含单题诊断字段，另加：
     - raw_response: 模型原始文本
     - model_used:   使用的模型名
     - rag_hits:     召回的知识片段数
@@ -107,51 +143,82 @@ def diagnose_question(
     rag_context = ""
     rag_hits = 0
     if use_rag and query:
-        rag_context = rag_retriever.build_context(query, top_k=3, module=module)
-        rag_hits = len(rag_context.split("\n\n")) if rag_context else 0
+        hits = rag_retriever.retrieve(query, module=module)
+        rag_context = rag_retriever.format_context(hits)
+        rag_hits = len(hits)
 
     user_prompt = _build_user_prompt(question, rag_context, custom_prompt)
 
     # 如果用户提供了自定义提示词，追加到 system prompt
     system = SYSTEM_PROMPT
     if custom_prompt:
-        system += f"\n\n用户附加了自定义诊断要求，请在保持 JSON 结构的同时，重点按照用户的思路框架进行分析。"
+        system += "\n\n用户附加了自定义诊断要求，请在保持 JSON 结构的同时，重点按照用户的思路框架进行分析。"
 
-    raw_text = llm_client.chat(system, user_prompt, temperature=0.3, force_json=True)
+    raw_text = await llm_client.chat(cfg, system, user_prompt, temperature=0.3, force_json=True)
 
-    from app.services.llm_client import _extract_json
-
-    try:
-        parsed = _extract_json(raw_text)
-    except Exception:
-        parsed = {}
-
-    result = _normalize(parsed)
+    result = _parse_report(raw_text, _QuestionReport)
     result["raw_response"] = raw_text
-    result["model_used"] = llm_client.model
+    result["model_used"] = cfg.model_name
     result["rag_hits"] = rag_hits
     return result
 
 
 MODULE_DIAGNOSE_SYSTEM = """你是一位拥有10年经验的公考（行测与申论）顶级名师，擅长分析学生系统性弱项。
-请根据用户提供的「某模块错题摘要」和「该模块完整知识库」，做一份系统性综合诊断。
+请结合错题摘要、已有单题诊断和参考知识，做一份系统性综合诊断。
 输出 JSON，结构如下：
 {
   "knowledge_gaps": ["知识盲区1", "知识盲区2", ...],
-  "error_patterns": ["高频错因模式1（含统计说明）", "高频错因模式2", ...],
+  "error_patterns": ["样题反映的可能错因及依据", ...],
   "improvement_plan": ["针对性提升建议1", "针对性提升建议2", ...],
   "weekly_schedule": ["第1天：…", "第2天：…", ..., "第7天：…"],
-  "summary": "整体综合分析文字（200-400字，包含进步/退步判断、核心短板定位）"
+  "summary": "基于现有样题的分析、局限和训练重点"
 }
 
 要求：
 1. 只输出 JSON，不要输出额外文字或 markdown 代码块。
-2. knowledge_gaps：结合知识库内容，找出用户明显没有掌握的知识点或技巧。
-3. error_patterns：从错题中归纳高频错因模式（如"审题不清导致主体判断失误"占比40%）。
+2. knowledge_gaps：结合知识库，指出样题中可能需要复习的知识点或技巧。
+3. error_patterns：仅根据展示的样题提出错因假设，说明依据，不能推断未展示题目的错因。
 4. improvement_plan：具体可操作的提升方案（如"每日练习XX专题10题"）。
 5. weekly_schedule：给出一周训练计划，精确到每天的内容和题量。
-6. summary：综合分析，指出最核心的1-2个薄弱环节和突破方向。
+6. summary：仅有错题摘要，没有全部作答和时间序列。不得推断正确率、错因占比或进退步趋势。
+   只可引用给定的错题数和分组计数，样本不足时明确说明局限。
 7. 所有字段用中文。"""
+
+
+def _clip(text: str, budget: int) -> str:
+    # 兼容不同模型的离线估算。对字节级 BPE，UTF-8 字节数是文本 token 数的保守上界。
+    return text.encode()[:max(0, budget)].decode(errors="ignore")
+
+
+def _sample_summary(questions: list[dict[str, Any]], budget: int) -> tuple[str, int]:
+    groups: dict[str, list[dict]] = {}
+    for question in questions:
+        tag = question.get("knowledge_tag") or "未分类"
+        groups.setdefault(tag, []).append(question)
+
+    lines = []
+    shown = 0
+    for tag, group in sorted(groups.items(), key=lambda item: -len(item[1])):
+        heading = f"\n【{tag[:48]}】共 {len(group)} 题"
+        # 优先展示已有诊断的题目，避免把模型原始响应重新传给模型。
+        for q in sorted(group, key=lambda q: not q.get("diagnosis"))[:2]:
+            line = (
+                f"{heading}\n- {q['content'][:80]} "
+                f"你选{(q.get('user_answer') or '?')[:10]}，"
+                f"正确{(q.get('correct_answer') or '?')[:10]}"
+            )
+            prior = q.get("diagnosis") or {}
+            for key, label in (("error_reason", "已有错因"), ("action_advice", "训练建议")):
+                if prior.get(key):
+                    line += f"，{label}：{prior[key][:64]}"
+            cost = len(line.encode())
+            if cost > budget:
+                return "".join(lines), shown
+            lines.append(line)
+            budget -= cost
+            shown += 1
+            heading = ""
+    return "".join(lines), shown
 
 
 def _build_module_diagnose_prompts(
@@ -159,101 +226,42 @@ def _build_module_diagnose_prompts(
     wrong_questions: list[dict[str, Any]],
     custom_prompt: str = "",
 ) -> tuple[str, str]:
-    """构建模块综合诊断的 system prompt 和 user prompt。供单模型和多模型共用。"""
-    from app.services.rag_service import _resolve_kb_path, load_module_skills_text
-
-    # 1. 生成错题摘要：按 knowledge_tag 分组统计
-    tag_groups: dict[str, list[dict[str, Any]]] = {}
-    for q in wrong_questions:
-        tag = q.get("knowledge_tag") or "未分类"
-        tag_groups.setdefault(tag, []).append(q)
-
-    summary_lines: list[str] = []
-    summary_lines.append(f"模块：{module}")
-    summary_lines.append(f"错题总数：{len(wrong_questions)}")
-    summary_lines.append("")
-    summary_lines.append("按知识点分组统计：")
-    for tag, qs in sorted(tag_groups.items(), key=lambda x: -len(x[1])):
-        summary_lines.append(f"\n【{tag}】共 {len(qs)} 题")
-        for q in qs[:2]:
-            content_preview = (q.get("content") or "")[:80]
-            user_ans = q.get("user_answer") or "?"
-            correct_ans = q.get("correct_answer") or "?"
-            summary_lines.append(
-                f"  - {content_preview}…  你选{user_ans}，正确{correct_ans}"
-            )
-        if len(qs) > 2:
-            summary_lines.append(f"  - （另有 {len(qs)-2} 题省略）")
-
-    error_summary = "\n".join(summary_lines)
-
-    # 2. 读取该模块完整知识库（主库 + 名师做题思路）
-    kb_path = _resolve_kb_path(module)
-    kb_content = ""
-    if kb_path.exists():
-        kb_content = kb_path.read_text(encoding="utf-8")
-
-    teacher_content = load_module_skills_text(module)
-
-    # 3. 组装 user prompt
-    parts: list[str] = []
-    parts.append("以下是该模块的错题摘要：\n")
-    parts.append(error_summary)
-    if kb_content:
-        parts.append("\n\n以下是该模块的完整知识库：\n")
-        parts.append(kb_content)
-    if teacher_content:
-        parts.append("\n\n以下是该模块的名师做题思路与技巧（请优先参照其中的方法体系与例题）：\n")
-        parts.append(teacher_content)
-    if custom_prompt:
-        parts.append(f"\n\n【用户自定义诊断要求】\n{custom_prompt}")
-    parts.append(
-        "\n\n⚠️ 重要：无论用户提出了什么自定义要求，你都必须严格按照上面系统提示中的 JSON 结构输出。"
-        "只输出一个 JSON 对象，包含 knowledge_gaps、error_patterns、improvement_plan、weekly_schedule、summary 五个字段。"
-        "不要输出任何额外的文字、解释或 markdown 代码块。"
-    )
-
-    user_prompt = "\n".join(parts)
-
     system = MODULE_DIAGNOSE_SYSTEM
-    if custom_prompt:
-        system += (
-            "\n\n用户附加了自定义诊断要求，请在保持上述 JSON 结构不变的前提下，"
-            "将用户要求的分析思路融入到各字段的内容中。"
-            "切记：最终输出必须是且仅是一个合法的 JSON 对象。"
-        )
+    header = f"模块：{module[:64]}\n错题总数：{len(wrong_questions)}\n"
+    # 给样题数量、章节标题和消息边界预留空间。
+    budget = settings.MODULE_TOKEN_BUDGET - len((system + header).encode()) - 200
+    custom = _clip(f"\n【用户自定义诊断要求】\n{custom_prompt}", budget // 4) if custom_prompt else ""
+    budget -= len(custom.encode())
+    samples, shown = _sample_summary(wrong_questions, budget * 2 // 3)
+    header += f"展示样题数：{shown}（每组最多 2 题，题干最多 80 字）\n"
+    remaining = budget - len(samples.encode())
+    skills = load_module_skills_text(module)
+    kb_path = _resolve_kb_path(module)
+    kb = kb_path.read_text(encoding="utf-8") if kb_path.exists() else ""
+    reference = _clip("\n【参考知识库】\n" + kb, remaining // 2 if skills else remaining) if kb else ""
+    methods = _clip("\n【技能与例题】\n" + skills, remaining - len(reference.encode())) if skills else ""
+    return system, header + samples + reference + methods + custom
 
-    return system, user_prompt
 
-
-def diagnose_module(
+async def diagnose_module(
     module: str,
     wrong_questions: list[dict[str, Any]],
     custom_prompt: str = "",
+    *,
+    cfg: EffectiveConfig,
 ) -> dict[str, Any]:
     """对一个模块的全部错题做综合诊断（单模型）。"""
     system, user_prompt = _build_module_diagnose_prompts(
         module, wrong_questions, custom_prompt
     )
 
-    raw_text = llm_client.chat(system, user_prompt, temperature=0.4, force_json=True)
-
-    from app.services.llm_client import _extract_json
-
-    try:
-        parsed = _extract_json(raw_text)
-    except Exception:
-        parsed = {}
+    raw_text = await llm_client.chat(cfg, system, user_prompt, temperature=0.4, force_json=True)
 
     return {
         "module": module,
         "total_wrong": len(wrong_questions),
-        "knowledge_gaps": parsed.get("knowledge_gaps", []),
-        "error_patterns": parsed.get("error_patterns", []),
-        "improvement_plan": parsed.get("improvement_plan", []),
-        "weekly_schedule": parsed.get("weekly_schedule", []),
-        "summary": parsed.get("summary", ""),
-        "model_used": llm_client.model,
+        **_parse_report(raw_text, _ModuleReport),
+        "model_used": cfg.model_name,
     }
 
 
@@ -265,10 +273,11 @@ MULTI_MODEL_JUDGE_SYSTEM = """你是一位顶级公考教研组组长。
 
 规则：
 1. knowledge_gaps：合并去重，保留所有被提及的知识盲区，优先保留被多位名师共同指出的。
-2. error_patterns：保留被多位名师共同指出的高频错因（标注共识度），独特但有价值的观点也保留。
+2. error_patterns：说明多个报告共同提出的错因假设及依据，证据不足时应明确说明。
 3. improvement_plan：综合最佳建议，避免重复，具体可操作。
 4. weekly_schedule：综合优化出最合理的一周训练计划。
 5. summary：写一份 300-500 字的深度综合分析，指出各分析的共识点和独到见解。
+6. 报告仅基于部分错题样例，不得推断正确率、错因占比或进退步趋势。
 
 输出 JSON 结构：
 {
@@ -281,196 +290,110 @@ MULTI_MODEL_JUDGE_SYSTEM = """你是一位顶级公考教研组组长。
 只输出 JSON，不要有任何额外文字或 markdown 代码块。"""
 
 
-def _call_single_model(cfg, system: str, user_prompt: str) -> dict[str, Any]:
-    """使用指定模型配置调用 LLM 并解析结果。"""
-    from app.services.llm_client import _extract_json
-
-    raw = llm_client.chat_with_config(
-        cfg, system, user_prompt, temperature=0.4, force_json=True
-    )
+async def _call_single_model(cfg: ModelConfigForLLM, system: str, user_prompt: str) -> dict[str, Any]:
+    """每个配置保留一条记录，同名配置也可以分别参与综合。"""
+    metadata = {"model_name": cfg.model_name, "config_name": cfg.name}
     try:
-        return _extract_json(raw)
-    except Exception:
-        return {}
+        raw = await llm_client.chat_with_config(
+            cfg, system, user_prompt, temperature=0.4, force_json=True
+        )
+        return {**metadata, **_parse_report(raw, _ModuleReport)}
+    except InvalidDiagnosisError as exc:
+        return {**metadata, "error": str(exc)}
+    except Exception as exc:
+        return {**metadata, "error": f"模型调用失败（{type(exc).__name__}）"}
 
 
-def diagnose_module_multi(
+async def _combine_reports(
+    judge: ModelConfigForLLM, module: str, reports: list[dict[str, Any]]
+) -> dict[str, Any]:
+    if len(reports) > 1:
+        intro = f"以下是 {len(reports)} 份「{module[:64]}」模块报告节选，请综合分析并输出 JSON。\n"
+        remaining = settings.MODULE_TOKEN_BUDGET - len((MULTI_MODEL_JUDGE_SYSTEM + intro).encode())
+        share = max(0, remaining // len(reports) - 1)
+        prompt = intro + "\n".join(
+            _clip(json.dumps(report, ensure_ascii=False), share) for report in reports
+        )
+        try:
+            raw = await llm_client.chat_with_config(
+                judge, MULTI_MODEL_JUDGE_SYSTEM, prompt, temperature=0.3, force_json=True
+            )
+            return {
+                **_parse_report(raw, _ModuleReport),
+                "model_used": judge.model_name,
+                "judge_model": judge.name,
+            }
+        except Exception as exc:
+            logger.warning("裁判综合失败，沿用首份有效报告（%s）", type(exc).__name__)
+
+    first = reports[0]
+    return {
+        **_ModuleReport.model_validate(first).model_dump(),
+        "model_used": first["model_name"],
+        "judge_model": None,
+    }
+
+
+async def diagnose_module_multi(
     module: str,
     wrong_questions: list[dict[str, Any]],
     custom_prompt: str = "",
+    *,
+    cfg: EffectiveConfig,
+    configs: list[ModelConfigForLLM],
+    progress: Optional[Callable[[int, int, int], None]] = None,
 ) -> dict[str, Any]:
-    """多模型联合诊断：各模型独立分析 → 裁判模型综合。"""
-    import concurrent.futures
-
-    from app.services.config_service import get_model_configs_for_llm, get_judge_config
-    from app.services.llm_client import _extract_json
-
-    configs = get_model_configs_for_llm()
+    """一次读取配置，并行调用，按配置顺序汇总，避免响应速度决定报告来源。"""
+    total = len(configs) if len(configs) >= 2 else 1
+    if progress:
+        progress(total, 0, 0)
     if len(configs) < 2:
-        # 不足 2 个模型，退化为单模型
-        return diagnose_module(module, wrong_questions, custom_prompt)
+        try:
+            result = await diagnose_module(module, wrong_questions, custom_prompt, cfg=cfg)
+        except Exception:
+            if progress:
+                progress(1, 1, 1)
+            raise
+        if progress:
+            progress(1, 1, 0)
+        return {**result, "is_multi_model": False}
 
-    judge_cfg = get_judge_config()
-    # 所有启用的模型都参与分析（包括裁判模型）
-    worker_configs = configs
+    system, user_prompt = _build_module_diagnose_prompts(module, wrong_questions, custom_prompt)
+    done = failed = 0
 
-    # 构建共用 prompt
-    system, user_prompt = _build_module_diagnose_prompts(
-        module, wrong_questions, custom_prompt
-    )
+    async def run_model(model: ModelConfigForLLM):
+        nonlocal done, failed
+        report = await _call_single_model(model, system, user_prompt)
+        done += 1
+        failed += int("error" in report)
+        if progress:
+            progress(total, done, failed)
+        return report
 
-    # 并发调用所有工作模型
-    results: dict[str, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(worker_configs)) as pool:
-        futures = {
-            pool.submit(_call_single_model, cfg, system, user_prompt): cfg
-            for cfg in worker_configs
-        }
-        for future in concurrent.futures.as_completed(futures):
-            cfg = futures[future]
-            try:
-                result = future.result()
-                results[cfg.name] = {
-                    "model_name": cfg.model_name,
-                    "config_name": cfg.name,
-                    **result,
-                }
-            except Exception as e:
-                results[cfg.name] = {
-                    "model_name": cfg.model_name,
-                    "config_name": cfg.name,
-                    "error": str(e),
-                }
+    results = await asyncio.gather(*(run_model(model) for model in configs))
 
-    # 筛选成功的结果
-    successful = {
-        name: r for name, r in results.items() if "error" not in r and r.get("summary")
-    }
-
+    successful = [r for r in results if "error" not in r]
     if not successful:
-        # 所有模型都失败了
-        return {
-            "module": module,
-            "total_wrong": len(wrong_questions),
-            "knowledge_gaps": [],
-            "error_patterns": [],
-            "improvement_plan": [],
-            "weekly_schedule": [],
-            "summary": "所有模型均调用失败，请检查模型配置。",
-            "model_used": None,
-            "is_multi_model": True,
-            "models_used": [cfg.name for cfg in worker_configs],
-            "judge_model": None,
-            "individual_results": [
-                {
-                    "model_name": r.get("model_name", ""),
-                    "config_name": r.get("config_name", ""),
-                    "knowledge_gaps": r.get("knowledge_gaps", []),
-                    "error_patterns": r.get("error_patterns", []),
-                    "improvement_plan": r.get("improvement_plan", []),
-                    "weekly_schedule": r.get("weekly_schedule", []),
-                    "summary": r.get("summary", ""),
-                    "error": r.get("error"),
-                }
-                for r in results.values()
-            ],
-        }
+        raise InvalidDiagnosisError("所有模型均未生成有效报告，请检查模型配置或重试。")
 
-    if len(successful) == 1:
-        # 只有一个成功，直接用它的结果
-        only = list(successful.values())[0]
-        return {
-            "module": module,
-            "total_wrong": len(wrong_questions),
-            "knowledge_gaps": only.get("knowledge_gaps", []),
-            "error_patterns": only.get("error_patterns", []),
-            "improvement_plan": only.get("improvement_plan", []),
-            "weekly_schedule": only.get("weekly_schedule", []),
-            "summary": only.get("summary", ""),
-            "model_used": only.get("model_name"),
-            "is_multi_model": True,
-            "models_used": [cfg.name for cfg in worker_configs],
-            "judge_model": None,
-            "individual_results": [
-                {
-                    "model_name": r.get("model_name", ""),
-                    "config_name": r.get("config_name", ""),
-                    "knowledge_gaps": r.get("knowledge_gaps", []),
-                    "error_patterns": r.get("error_patterns", []),
-                    "improvement_plan": r.get("improvement_plan", []),
-                    "weekly_schedule": r.get("weekly_schedule", []),
-                    "summary": r.get("summary", ""),
-                    "error": r.get("error"),
-                }
-                for r in results.values()
-            ],
-        }
-
-    # 裁判综合阶段
-    judge_user_parts = [
-        f"以下是 {len(successful)} 位 AI 名师对「{module}」模块的独立诊断报告：\n"
-    ]
-    for name, r in successful.items():
-        # 只传结构化字段给裁判，节省 token
-        compact = {
-            k: r.get(k, [])
-            for k in ("knowledge_gaps", "error_patterns", "improvement_plan",
-                       "weekly_schedule", "summary")
-        }
-        judge_user_parts.append(
-            f"【{name}（{r.get('model_name', '')})】\n"
-            f"{json.dumps(compact, ensure_ascii=False)}\n"
-        )
-    judge_user_parts.append("\n请综合以上所有报告，输出最终综合诊断 JSON。")
-    judge_user_prompt = "\n".join(judge_user_parts)
-
-    try:
-        judge_raw = llm_client.chat_with_config(
-            judge_cfg, MULTI_MODEL_JUDGE_SYSTEM, judge_user_prompt,
-            temperature=0.3, force_json=True,
-        )
-        judge_parsed = _extract_json(judge_raw)
-    except Exception:
-        # 裁判失败，用第一个成功结果兜底
-        first = list(successful.values())[0]
-        judge_parsed = {
-            k: first.get(k, [])
-            for k in ("knowledge_gaps", "error_patterns", "improvement_plan",
-                       "weekly_schedule", "summary")
-        }
-
+    judge = next((cfg for cfg in configs if cfg.is_judge), configs[0])
     return {
         "module": module,
         "total_wrong": len(wrong_questions),
-        "knowledge_gaps": judge_parsed.get("knowledge_gaps", []),
-        "error_patterns": judge_parsed.get("error_patterns", []),
-        "improvement_plan": judge_parsed.get("improvement_plan", []),
-        "weekly_schedule": judge_parsed.get("weekly_schedule", []),
-        "summary": judge_parsed.get("summary", ""),
-        "model_used": judge_cfg.model_name if judge_cfg else None,
+        **await _combine_reports(judge, module, successful),
         "is_multi_model": True,
-        "models_used": [cfg.name for cfg in worker_configs],
-        "judge_model": judge_cfg.name if judge_cfg else None,
-        "individual_results": [
-            {
-                "model_name": r.get("model_name", ""),
-                "config_name": r.get("config_name", ""),
-                "knowledge_gaps": r.get("knowledge_gaps", []),
-                "error_patterns": r.get("error_patterns", []),
-                "improvement_plan": r.get("improvement_plan", []),
-                "weekly_schedule": r.get("weekly_schedule", []),
-                "summary": r.get("summary", ""),
-                "error": r.get("error"),
-            }
-            for r in results.values()
-        ],
+        "models_used": [cfg.name for cfg in configs],
+        "individual_results": results,
     }
 
 
-def summarize_weakness(module_stats: list[dict[str, Any]]) -> dict[str, Any]:
+async def summarize_weakness(
+    module_stats: list[dict[str, Any]], *, cfg: EffectiveConfig
+) -> dict[str, Any]:
     """基于各模块统计，让 LLM 生成弱项总结与提分建议。"""
     system = (
         "你是一位公考提分规划师。根据用户各模块的做题统计（错题率、平均用时），"
+        "avg_time 为 null 表示没有用时数据，不得据此评价答题速度。"
         "找出最需要提升的弱项，并给出一周提分计划。只输出 JSON，结构为："
         '{"weakest_modules": ["模块1","模块2","模块3"], '
         '"summary": "整体诊断", "weekly_plan": ["day1...","day2..."]}'
@@ -479,7 +402,8 @@ def summarize_weakness(module_stats: list[dict[str, Any]]) -> dict[str, Any]:
         module_stats, ensure_ascii=False, indent=2
     )
     try:
-        return llm_client.chat_json(system, user, temperature=0.4)
+        data = await llm_client.chat_json(cfg, system, user, temperature=0.4)
+        return _WeaknessReport.model_validate(data).model_dump()
     except Exception:
         return {
             "weakest_modules": [s.get("module") for s in module_stats[:3]],

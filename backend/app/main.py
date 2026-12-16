@@ -3,19 +3,32 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlmodel import Session
 
+from app.api import agent, analytics, jobs, questions, settings_route
+from app.api.errors import ErrorResponse, install_handlers, require_token
 from app.core.config import settings
-from app.db.session import init_db
-from app.api import agent, analytics, questions, settings_route
+from app.db import session
+from app.services import config_service, job_service
+from app.services.llm_client import llm_client
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 启动时建表；SQLite 零配置，幂等，重复调用安全。
-    init_db()
-    yield
+    session.init_db()
+    with Session(session.engine) as db:
+        config_service.encrypt_existing_keys(db)
+        job_service.fail_interrupted(db)
+    app.state.jobs = job_service.JobRunner(settings.JOB_MAX_CONCURRENCY)
+    try:
+        yield
+    finally:
+        await app.state.jobs.shutdown()
+        await llm_client.aclose()
+        with Session(session.engine) as db:
+            job_service.fail_interrupted(db)
 
 
 app = FastAPI(
@@ -30,10 +43,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(questions.router)
-app.include_router(agent.router)
-app.include_router(analytics.router)
-app.include_router(settings_route.router)
+install_handlers(app)
+for api in (questions, agent, analytics, settings_route, jobs):
+    app.include_router(
+        api.router, dependencies=[Depends(require_token)],
+        responses={
+            401: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+            "default": {"model": ErrorResponse},
+        },
+    )
 
 
 @app.get("/health")

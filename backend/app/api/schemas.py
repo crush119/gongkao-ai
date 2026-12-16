@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 from datetime import datetime, date
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
 # ---------- Question ----------
@@ -21,6 +21,7 @@ class QuestionCreate(BaseModel):
     explanation: Optional[str] = None
     time_spent: Optional[int] = None
     module: Optional[str] = None
+    knowledge_tag: Optional[str] = None
     source: str = "manual"
 
 
@@ -43,8 +44,7 @@ class DiagnosisRead(BaseModel):
     model_used: Optional[str] = None
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class QuestionRead(BaseModel):
@@ -63,31 +63,63 @@ class QuestionRead(BaseModel):
     created_at: datetime
     diagnosis: Optional[DiagnosisRead] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ---------- Sync (fenbi extension) ----------
-class SyncItem(BaseModel):
-    """插件同步的单条记录，字段宽松，交给 parser 归一化。"""
+class AttemptInput(BaseModel):
+    """练习的判题结果，不包含题干或解析。"""
 
-    model_config = {"extra": "allow"}
+    model_config = ConfigDict(str_strip_whitespace=True)
 
-    content: Optional[str] = None
+    question_id: str = Field(min_length=1)
+    module: Optional[str] = None
+    is_correct: bool
+    time_spent: Optional[int] = Field(None, ge=0)
+
+
+class KeypointInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(min_length=1)
+    question_count: int = Field(ge=0)
+    correct_count: int = Field(0, ge=0)
+    time: float = Field(0, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def check_counts(self):
+        if self.correct_count > self.question_count:
+            raise ValueError("答对题数不能超过练习题数")
+        return self
 
 
 class SyncPayload(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    report_id: Optional[str] = Field(None, min_length=1)
+    practiced_at: Optional[AwareDatetime] = None
+    attempts: list[AttemptInput] = Field(default_factory=list)
     items: list[dict[str, Any]] = Field(default_factory=list)
     auto_diagnose: bool = False
-    # 报告接口 subReports 里的知识点正确率统计（弱项雷达数据源）
-    keypoint_stats: list[dict[str, Any]] = Field(default_factory=list)
+    keypoint_stats: list[KeypointInput] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_attempts(self):
+        if self.attempts and not self.report_id:
+            raise ValueError("同步作答记录需要报告 ID")
+        if len({a.question_id for a in self.attempts}) != len(self.attempts):
+            raise ValueError("同一份练习报告中的题目 ID 不能重复")
+        return self
 
 
 class SyncResult(BaseModel):
+    report_id: Optional[str] = None
+    accepted_attempts: int
     received: int
     saved: int
     skipped: int
     diagnosed: int
+    diagnosis_failed: int = 0
     question_ids: list[int]
 
 
@@ -126,22 +158,24 @@ class ModuleStat(BaseModel):
     total: int
     wrong: int
     wrong_rate: float
-    avg_time: float
+    avg_time: Optional[float]
 
 
 class TrendPoint(BaseModel):
     day: date
     questions_done: int
     wrong_count: int
-    wrong_rate: float
+    wrong_rate: Optional[float]
 
 
 class DashboardResponse(BaseModel):
     today_done: int
     today_wrong: int
-    today_wrong_rate: float
+    today_wrong_rate: Optional[float]
     total_questions: int
     total_wrong: int
+    notebook_wrong: int
+    undated_attempts: int
     weakest_points: list[str]
     module_stats: list[ModuleStat]
     trend: list[TrendPoint]
@@ -281,6 +315,44 @@ class MultiModelDiagnoseResponse(BaseModel):
     models_used: list[str] = Field(default_factory=list)
     judge_model: Optional[str] = None
     individual_results: list[IndividualModelResult] = Field(default_factory=list)
+
+
+class ModuleReportItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    module: str
+    kind: Literal["module", "multi"]
+    question_count: int
+    created_at: datetime
+
+
+class ModuleReportPage(BaseModel):
+    total: int
+    items: list[ModuleReportItem]
+
+
+class ModuleReportDetail(ModuleReportItem):
+    result: dict[str, Any]
+
+
+class JobAccepted(BaseModel):
+    job_id: str
+    status: Literal["queued"] = "queued"
+
+
+class JobProgress(BaseModel):
+    total: int
+    done: int
+    failed: int
+
+
+class JobStatus(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    progress: JobProgress
+    result: Optional[dict[str, Any]] = None
+    error: Optional[str] = None
 
 
 # ---------- Radar (知识点弱项雷达) ----------

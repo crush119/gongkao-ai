@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""验证技能包（skills/）与名师知识库是否被 RAG 真正调用。
+"""验证技能包（knowledge/skills/）是否被 RAG 真正调用。
 
 分三层，从不烧 API 到烧 API：
 
   Layer 1（默认，无需 API Key）：直接调 RAG，断言技能包被扫描、切片，
                                   且题干能召回到「技能·」片段（触发词生效）。
   Layer 2（无需 API Key）：mock 掉 LLM，捕获真正送进模型的 user_prompt，
-                            断言里面确实含有技能包/名师内容。
+                            断言里面确实含有技能包内容。
   Layer 3（需要 API Key，用 --live 打开）：真调一次 LLM，看端到端输出。
 
 用法：
@@ -21,8 +21,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 # 让脚本能直接 import app.*（把 backend/ 加入 sys.path）
 _BACKEND = Path(__file__).resolve().parent.parent
@@ -31,7 +33,6 @@ if str(_BACKEND) not in sys.path:
 
 from app.services.rag_service import (
     _resolve_skill_dir,
-    _resolve_teacher_path,
     load_module_skills_text,
     rag_retriever,
 )
@@ -87,8 +88,6 @@ def test_layer1_skill_pack_retrieved() -> None:
         for h in hits:
             if h["title"].startswith("技能·"):
                 src = "技能包"
-            elif h["title"].startswith("名师·"):
-                src = "名师库"
             else:
                 src = "主知识库"
             print(f"   {h['score']}  [{src}]  {h['title']}")
@@ -141,37 +140,36 @@ def test_layer2_skill_content_in_prompt() -> None:
 
     captured: dict[str, str] = {}
 
-    def _fake_chat(system, user_prompt, temperature=0.3, force_json=True):
+    def _fake_chat(cfg, system, user_prompt, temperature=0.3, force_json=True):
         captured["system"] = system
         captured["user_prompt"] = user_prompt
         return (
-            '{"module":"","knowledge_point":"","error_reason":"",'
-            '"correct_reasoning":"","core_concept":"","shortcut_skills":"",'
-            '"action_advice":""}'
+            '{"module":"数量关系","knowledge_point":"工程问题","error_reason":"漏算",'
+            '"correct_reasoning":"先求效率","core_concept":"工作量","shortcut_skills":"赋值法",'
+            '"action_advice":"复习工程问题"}'
         )
 
-    orig_chat = agent_service.llm_client.chat
-    agent_service.llm_client.chat = _fake_chat
-    try:
+    cfg = agent_service.EffectiveConfig("", "", "offline", False, "env")
+    with patch.object(agent_service, "llm_client", new_callable=AsyncMock) as client:
+        client.chat.side_effect = _fake_chat
         for module in _SKILL_MODULES:
             captured.clear()
-            agent_service.diagnose_question(
+            report = asyncio.run(agent_service.diagnose_question(
                 {"content": _SAMPLES[module], "module": module},
-                use_rag=True,
-            )
+                use_rag=True, cfg=cfg,
+            ))
+            assert report["rag_hits"] == len(rag_retriever.retrieve(_SAMPLES[module], module=module))
             prompt = captured.get("user_prompt", "")
             assert prompt, f"[{module}] 没捕获到 user_prompt"
 
-            has_skill = "技能·" in prompt or "名师·" in prompt
-            print(f"\n【{module}】user_prompt 长度={len(prompt)}  含技能/名师内容={has_skill}")
+            has_skill = "技能·" in prompt
+            print(f"\n【{module}】user_prompt 长度={len(prompt)}  含技能内容={has_skill}")
             idx = prompt.find("参考知识库")
             if idx >= 0:
                 print("   参考知识库片段预览：")
                 print("   " + prompt[idx : idx + 200].replace("\n", "\n   "))
 
-            assert has_skill, f"[{module}] 送进 LLM 的 prompt 里没有技能/名师内容"
-    finally:
-        agent_service.llm_client.chat = orig_chat
+            assert has_skill, f"[{module}] 送进 LLM 的 prompt 里没有技能内容"
 
     print("\nLayer 2 通过：技能包内容确实被拼进了送往 LLM 的 prompt。")
 
@@ -194,17 +192,25 @@ def test_layer2b_module_diagnose_uses_skill_pack() -> None:
 # ---------------------------------------------------------------------------
 # Layer 3：真调 LLM（需要 API Key，--live 打开）
 # ---------------------------------------------------------------------------
-def run_layer3_live() -> None:
+async def run_layer3_live() -> None:
     """真调一次 LLM，端到端看诊断输出（会消耗 API 额度）。"""
     _print_header("Layer 3 · 真实 LLM 端到端（烧 API）")
 
-    from app.services.agent_service import diagnose_question
+    from sqlmodel import Session
+    from app.db import session
+    from app.services.agent_service import diagnose_question, llm_client
+    from app.services.config_service import get_effective_config
 
     module = "数量关系"
-    result = diagnose_question(
-        {"content": _SAMPLES[module], "module": module},
-        use_rag=True,
-    )
+    session.init_db()
+    with Session(session.engine) as db:
+        cfg = get_effective_config(db)
+    try:
+        result = await diagnose_question(
+            {"content": _SAMPLES[module], "module": module}, use_rag=True, cfg=cfg,
+        )
+    finally:
+        await llm_client.aclose()
     print(f"\n模块：{result.get('module')}")
     print(f"知识点：{result.get('knowledge_point')}")
     print(f"召回片段数 rag_hits：{result.get('rag_hits')}")
@@ -228,7 +234,7 @@ if __name__ == "__main__":
     test_layer2b_module_diagnose_uses_skill_pack()
 
     if live:
-        run_layer3_live()
+        asyncio.run(run_layer3_live())
     else:
         print("\n（跳过 Layer 3 真实 LLM 调用。加 --live 参数可开启。）")
 

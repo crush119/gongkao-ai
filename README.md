@@ -41,7 +41,7 @@
 
 ## 组成
 
-- `backend/` — FastAPI + SQLite + openai SDK（对接 NewAPI）
+- `backend/` — FastAPI + SQLite + httpx（对接 OpenAI 兼容接口）
 - `frontend/` — Next.js (App Router) + Tailwind + shadcn 风格组件
 - `extension/` — Chrome MV3 插件，抓取粉笔错题并一键同步
 
@@ -59,7 +59,7 @@ source .venv/Scripts/activate
 # macOS / Linux
 # source .venv/bin/activate
 
-pip install -r requirements.txt
+python -X utf8 -m pip install --only-binary=greenlet -r requirements.txt
 
 # 配置 LLM：复制 .env.example 为 .env 并填入 NewAPI 信息
 cp .env.example .env
@@ -67,12 +67,12 @@ cp .env.example .env
 #   NEWAPI_API_KEY=sk-xxx
 #   MODEL_NAME=gpt-4o        # 或 deepseek-chat 等
 
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8002
 ```
 
-- API 文档：http://localhost:8000/docs
-- 健康检查：http://localhost:8000/health
-- 首次启动自动建表，数据库文件 `gongkao.db` 生成在 `backend/` 下。
+- API 文档 http://localhost:8002/docs
+- 健康检查 http://localhost:8002/health
+- 服务启动时自动运行 Alembic，默认数据库为 `backend/gongkao.db`。首次升级前请备份旧库，并以单个 Uvicorn worker 运行。详见[后端升级、配置与接口](backend/README.md)。
 
 > 未配置 `NEWAPI_API_KEY` 时，录入/同步仍可保存错题，但 AI 诊断会返回空字段或错误提示。
 
@@ -80,17 +80,19 @@ uvicorn app.main:app --reload --port 8000
 
 ```bash
 cd frontend
-npm install
-# 如后端不在默认地址，改 .env.local 里的 NEXT_PUBLIC_API_BASE
+npm ci
+# 在 frontend/.env.local 中设置 NEXT_PUBLIC_API_BASE=http://localhost:8002
 npm run dev
 ```
 
-打开 http://localhost:3000
+打开 http://localhost:3000 。前端与插件默认端口均为 8002；如后端运行在其它地址或端口，请在 `frontend/.env.local` 中设置 `NEXT_PUBLIC_API_BASE` 并在插件弹窗中同步修改。
 
 页面：
 - **工作台** `/` — 今日/累计刷题、错题率趋势、最弱知识点、各模块表现
 - **错题本** `/mistakes` — 按模块筛选、查看/触发 AI 诊断
 - **录入/诊断** `/upload` — 粘贴文本或结构化录入，实时诊断
+- **模块诊断** `/diagnosis` — 综合诊断、批量诊断与历史报告
+- **设置** `/settings` — 配置模型与连接参数
 
 ### 3. Chrome 插件
 
@@ -104,10 +106,24 @@ npm run dev
 ## 技术要点
 
 - **LLM 客户端**（`llm_client.py`）统一走 OpenAI 兼容接口，`response_format=json_object` 不支持时自动降级，并对 ```json``` 代码块做容错解析。
-- **RAG**（`rag_service.py`）零依赖字符 bigram + Dice 系数检索本地 `knowledge_base.md`，抑制模型臆造公式；可平滑替换为 ChromaDB / FAISS。
+- **RAG**（`rag_service.py`）通过字符 bigram 与 Dice 系数检索 `backend/knowledge/` 的模块资料和技能包，结合技能优先级与触发词排序。
 - **解析服务**（`parser_service.py`）兼容手动文本、OCR 文本与粉笔接口 JSON 的字段别名，答案统一归一化为大写字母。
 - **插件**采用「主世界拦截 fetch/XHR + 隔离世界 DOM 兜底」双策略，`document_start` 注入以确保早于页面请求。
 
+## 本地验证
+
+安装前后端依赖后，从项目根目录运行。后端测试使用内存 SQLite 和模拟模型，无需配置 API Key。
+
+```bash
+cd backend
+python -m pip install pytest
+python -X utf8 -m pytest -q
+cd ..
+node extension/test_merge.mjs
+node backend/tests/test_fenbi_extract.mjs
+npm --prefix frontend run build
+```
+
 ## 环境说明
 
-开发验证环境：Python 3.9、Node 24。`requirements.txt` 已针对 Windows + Python 3.9 锁定可用版本（`greenlet` 预编译轮子、`openai` 与 `httpx` 兼容版本）。
+开发验证环境为 Python 3.9 和 Node 24。Windows 下使用 `-X utf8` 读取含中文注释的依赖文件，`--only-binary=greenlet` 让 pip 选择可用的预编译包。

@@ -1,55 +1,23 @@
-"""轻量级 RAG 检索服务。
-
-MVP 阶段不引入向量数据库，改用基于关键词 / 字符 n-gram 的相似度检索，
-把本地 Markdown 知识库切成片段，按与查询文本的重合度召回 top-k。
-这样零依赖、离线可用，后续可平滑替换为 ChromaDB / FAISS。
-
-召回来源分三层，按模块自动选择：
-1. 主知识库 kb_<module>.md —— 基础概念、公式（始终参与召回）。
-2. 技能包 skills/<module>/*.md —— 细颗粒技能单元，带 triggers 触发词，
-   命中触发词给强加权，短题干也能精准召回（优先，存在即用）。
-3. 旧版名师文件 kb_<module>_teachers.md —— 当模块没有技能包目录时的回退。
-
-模块 → 主知识库文件映射：
-- 言语理解 → kb_yanyu.md
-- 数量关系 → kb_shuliang.md
-- 判断推理 → kb_panduan.md
-- 资料分析 → kb_ziliao.md
-- 常识判断 → kb_changshi.md
-- 申论     → kb_shenlun.md
-"""
+"""按模块从 Markdown 知识库和技能包检索相关片段。"""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
-_KB_DIR = Path(__file__).parent
+from app.core.config import settings
+from app.db.models import Module
+from app.services.taxonomy import infer_module
+
+_KB_DIR = Path(__file__).resolve().parents[2] / "knowledge"
 _SKILLS_DIR = _KB_DIR / "skills"
 
-# 模块名 → 知识库文件名 映射
-_MODULE_KB_MAP: dict[str, str] = {
-    "言语理解": "kb_yanyu.md",
-    "言语理解与表达": "kb_yanyu.md",
-    "数量关系": "kb_shuliang.md",
-    "判断推理": "kb_panduan.md",
-    "资料分析": "kb_ziliao.md",
-    "常识判断": "kb_changshi.md",
-    "申论": "kb_shenlun.md",
-}
-
-# 模块名 → 旧版名师做题思路文件 映射（仅当模块无技能包目录时作为回退）
-_MODULE_TEACHER_MAP: dict[str, str] = {
-    "数量关系": "kb_shuliang_teachers.md",
-    "判断推理": "kb_panduan_teachers.md",
-    "资料分析": "kb_ziliao_teachers.md",
-}
+_MODULE_KB_MAP = {m.value: f"kb_{m.name.lower()}.md" for m in Module}
 
 # 保留旧的通用知识库路径作为回退
 _KB_FALLBACK = _KB_DIR / "knowledge_base.md"
 
 # 打分权重
 _MAIN_KB_WEIGHT = 1.0      # 主知识库片段权重
-_TEACHER_WEIGHT = 1.15     # 旧版名师片段权重
 _SKILL_BODY_WEIGHT = 1.0   # 技能包正文 bigram 权重
 _SKILL_TRIGGER_BONUS = 0.15  # 技能包每命中一个触发词的加分（强信号）
 
@@ -120,35 +88,16 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, object], str]:
 
 def _resolve_kb_path(module: str | None) -> Path:
     """根据模块名决定加载哪个知识库文件。"""
-    if module:
-        # 尝试精确匹配
-        filename = _MODULE_KB_MAP.get(module)
-        if not filename:
-            # 模糊匹配：模块名包含关键词
-            module_lower = module.lower()
-            for key, val in _MODULE_KB_MAP.items():
-                if key in module_lower or module_lower in key:
-                    filename = val
-                    break
-        if filename:
-            path = _KB_DIR / filename
-            if path.exists():
-                return path
-    # 回退到通用知识库
+    key = _match_module_key(module)
+    if key:
+        path = _KB_DIR / _MODULE_KB_MAP[key]
+        if path.is_file():
+            return path
     return _KB_FALLBACK
 
 
 def _match_module_key(module: str | None) -> str | None:
-    """把传入的模块名归一到 _MODULE_KB_MAP 的标准键（支持模糊匹配）。"""
-    if not module:
-        return None
-    if module in _MODULE_KB_MAP:
-        return module
-    module_lower = module.lower()
-    for key in _MODULE_KB_MAP:
-        if key in module_lower or module_lower in key:
-            return key
-    return None
+    return infer_module(module)
 
 
 def _resolve_skill_dir(module: str | None) -> Path | None:
@@ -159,18 +108,6 @@ def _resolve_skill_dir(module: str | None) -> Path | None:
     # 技能目录名与标准模块键一致；言语等别名归一到同一键
     d = _SKILLS_DIR / key
     return d if d.is_dir() else None
-
-
-def _resolve_teacher_path(module: str | None) -> Path | None:
-    """根据模块名返回旧版名师文件（若存在）。仅在无技能包时使用。"""
-    key = _match_module_key(module)
-    if not key:
-        return None
-    filename = _MODULE_TEACHER_MAP.get(key)
-    if not filename:
-        return None
-    path = _KB_DIR / filename
-    return path if path.exists() else None
 
 
 class RAGRetriever:
@@ -271,76 +208,52 @@ class RAGRetriever:
                 1 for t in unit["triggers"] if t and t in query  # type: ignore[operator]
             )
             trigger_score = trigger_hits * _SKILL_TRIGGER_BONUS
-            score = body_score * _SKILL_BODY_WEIGHT + trigger_score
+            # 与模块技能排序一致，priority 数字越小越优先。乘权不影响零命中项。
+            priority = max(0, int(unit["priority"]))
+            score = (body_score * _SKILL_BODY_WEIGHT + trigger_score) / (1 + 0.05 * priority)
             if score <= 0:
                 continue
             out.append((score, "技能", str(unit["name"]), str(unit["body"])))
         return out
 
-    def _score_teacher(
-        self, q_grams: set[str], teacher_path: Path
-    ) -> list[tuple[float, str, str, str]]:
-        """对旧版名师文件打分（回退路径）。"""
-        sections, section_grams = self._load_kb(teacher_path)
-        out: list[tuple[float, str, str, str]] = []
-        for idx, grams in enumerate(section_grams):
-            if not grams:
-                continue
-            overlap = len(q_grams & grams)
-            if overlap == 0:
-                continue
-            score = 2 * overlap / (len(q_grams) + len(grams)) * _TEACHER_WEIGHT
-            title, body = sections[idx]
-            out.append((score, "名师", title, body))
-        return out
-
     def retrieve(
-        self, query: str, top_k: int = 3, module: str | None = None
+        self, query: str, top_k: int | None = None, module: str | None = None
     ) -> list[dict[str, str]]:
         """返回与查询最相关的 top_k 个知识片段。
 
-        召回主知识库 + 技能包（存在则用，否则回退旧版名师文件）。
-
-        Args:
-            query: 查询文本（通常是题目内容）
-            top_k: 返回的最大片段数
-            module: 模块名，用于选择对应的知识库
+        top_k 省略时读取 RAG_TOP_K，设为零可关闭召回。
         """
+        limit = settings.RAG_TOP_K if top_k is None else top_k
+        if limit <= 0:
+            return []
         q_grams = _char_bigrams(query)
         if not q_grams:
             return []
 
-        scored: list[tuple[float, str, str, str]] = []
-        # 1. 主知识库始终参与
-        scored.extend(self._score_main_kb(q_grams, module))
-
-        # 2. 技能包优先；无技能包时回退旧版名师文件
+        scored = self._score_main_kb(q_grams, module)
         skill_dir = _resolve_skill_dir(module)
         if skill_dir is not None:
             scored.extend(self._score_skill_pack(query, q_grams, skill_dir))
-        else:
-            teacher_path = _resolve_teacher_path(module)
-            if teacher_path is not None:
-                scored.extend(self._score_teacher(q_grams, teacher_path))
 
         if not scored:
             return []
 
         scored.sort(key=lambda x: x[0], reverse=True)
         results = []
-        for score, tag, title, body in scored[:top_k]:
+        for score, tag, title, body in scored[:limit]:
             results.append(
                 {"title": f"{tag}·{title}", "content": body, "score": f"{score:.3f}"}
             )
         return results
 
     def build_context(
-        self, query: str, top_k: int = 3, module: str | None = None
+        self, query: str, top_k: int | None = None, module: str | None = None
     ) -> str:
         """把召回的片段拼成一段可注入 Prompt 的上下文字符串。"""
-        hits = self.retrieve(query, top_k=top_k, module=module)
-        if not hits:
-            return ""
+        return self.format_context(self.retrieve(query, top_k=top_k, module=module))
+
+    @staticmethod
+    def format_context(hits: list[dict[str, str]]) -> str:
         blocks = [f"【{h['title']}】\n{h['content']}" for h in hits]
         return "\n\n".join(blocks)
 
@@ -348,27 +261,15 @@ class RAGRetriever:
 def load_module_skills_text(module: str | None) -> str:
     """加载一个模块的全部技能单元，拼成完整文本（供模块级综合诊断使用）。
 
-    优先用技能包目录；若无技能包，回退到旧版名师文件全文；再无则空串。
+    没有技能包时返回空串。
     """
     skill_dir = _resolve_skill_dir(module)
-    if skill_dir is not None:
-        units = rag_retriever._load_skill_pack(skill_dir)
-        if units:
-            # _module.md 解析后 name 取自 frontmatter 的 skill 或文件名；排在最前
-            def _sort_key(u: dict[str, object]) -> tuple[int, int, str]:
-                is_module = 0 if str(u["name"]) in ("_module", "模块总纲") else 1
-                return (is_module, int(u["priority"]), str(u["name"]))  # type: ignore[arg-type]
+    if skill_dir is None:
+        return ""
 
-            blocks = [
-                f"### {u['name']}\n{u['body']}"
-                for u in sorted(units, key=_sort_key)
-            ]
-            return "\n\n".join(blocks)
-
-    teacher_path = _resolve_teacher_path(module)
-    if teacher_path is not None and teacher_path.exists():
-        return teacher_path.read_text(encoding="utf-8")
-    return ""
+    units = rag_retriever._load_skill_pack(skill_dir)
+    ordered = sorted(units, key=lambda u: (int(u["priority"]), str(u["name"])))
+    return "\n\n".join(f"### {u['name']}\n{u['body']}" for u in ordered)
 
 
 rag_retriever = RAGRetriever()

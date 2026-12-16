@@ -2,6 +2,7 @@ from datetime import datetime, date
 from enum import Enum
 from typing import Optional
 
+from sqlalchemy import Index, text
 from sqlmodel import Field, SQLModel, Relationship
 
 
@@ -34,6 +35,7 @@ class Question(SQLModel, table=True):
 
     # 来源: manual / fenbi / ocr
     source: str = Field(default="manual")
+    sync_key: Optional[str] = Field(default=None, unique=True, index=True)
     is_correct: bool = Field(default=False, description="用户是否答对")
 
     created_at: datetime = Field(default_factory=datetime.utcnow)
@@ -50,7 +52,7 @@ class Diagnosis(SQLModel, table=True):
     __tablename__ = "diagnosis"
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    question_id: int = Field(foreign_key="question.id", index=True)
+    question_id: int = Field(foreign_key="question.id", index=True, unique=True)
 
     module: Optional[str] = None
     knowledge_point: Optional[str] = None
@@ -67,45 +69,52 @@ class Diagnosis(SQLModel, table=True):
     question: Optional[Question] = Relationship(back_populates="diagnosis")
 
 
-class UserProgress(SQLModel, table=True):
-    """进度追踪表，按天聚合。"""
+class PracticeReport(SQLModel, table=True):
+    """一次练习。缺少练习时间时不将导入日冒充练习日。"""
 
-    __tablename__ = "user_progress"
+    __tablename__ = "practice_report"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
-    day: date = Field(index=True, description="统计日期")
-    module: Optional[str] = Field(default=None, description="模块，None 表示全部")
-
-    questions_done: int = Field(default=0, description="刷题数")
-    wrong_count: int = Field(default=0, description="错题数")
-    avg_time: float = Field(default=0.0, description="平均用时（秒）")
-
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    id: str = Field(primary_key=True)
+    practice_day: Optional[date] = Field(default=None, index=True)
 
 
-class AppConfig(SQLModel, table=True):
-    """运行期配置表，单行（id=1）。
+class Attempt(SQLModel, table=True):
+    """一份报告中每题一行，独立于可随时清理的错题详情。"""
 
-    允许在前端页面配置 NewAPI 地址 / key / 模型，改后即时生效，
-    无需修改 .env 或重启后端。为空的字段回退到 .env 中的默认值。
-    """
+    __tablename__ = "attempt"
 
-    __tablename__ = "app_config"
+    report_id: str = Field(foreign_key="practice_report.id", primary_key=True)
+    question_id: str = Field(primary_key=True)
+    module: Optional[str] = None
+    is_correct: bool
+    time_spent: Optional[int] = None
 
-    id: Optional[int] = Field(default=1, primary_key=True)
-    newapi_base_url: Optional[str] = Field(default=None, description="NewAPI base_url")
-    newapi_api_key: Optional[str] = Field(default=None, description="NewAPI api_key")
-    model_name: Optional[str] = Field(default=None, description="模型名")
 
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
+class ReportKeypoint(SQLModel, table=True):
+    """按报告保存知识点快照，重发报告不重复累加。"""
+
+    __tablename__ = "report_keypoint"
+
+    report_id: str = Field(foreign_key="practice_report.id", primary_key=True)
+    name: str = Field(primary_key=True)
+    question_count: int
+    correct_count: int
+    time_sum: float
 
 
 class ModelConfig(SQLModel, table=True):
-    """多模型配置表。每行代表一个可用的 LLM 模型配置，用于多模型联合诊断。"""
+    """主模型空字段回退到环境配置，其他行用于多模型联合诊断。"""
 
     __tablename__ = "model_config"
+    __table_args__ = (
+        Index(
+            "uq_model_config_primary", "is_primary", unique=True,
+            sqlite_where=text("is_primary = 1"), postgresql_where=text("is_primary"),
+        ).ddl_if(dialect=("sqlite", "postgresql")),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
+    is_primary: bool = Field(default=False, sa_column_kwargs={"server_default": text("false")})
     name: str = Field(description="配置名称，如'DeepSeek 诊断'")
     base_url: str = Field(description="API 地址")
     api_key: str = Field(description="API Key")
@@ -118,12 +127,39 @@ class ModelConfig(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 
-class KeypointStat(SQLModel, table=True):
-    """知识点正确率统计（弱项雷达数据源）。
+class ModuleReport(SQLModel, table=True):
+    """模块报告快照，清理错题不会影响历史记录。"""
 
-    来自粉笔报告接口 subReports 的知识点树叶子节点，按知识点名累计。
-    多次练习同一知识点会累加，用于计算真实正确率与平均用时。
-    """
+    __tablename__ = "module_report"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    module: str = Field(index=True)
+    kind: str
+    question_count: int
+    result_json: str
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class DiagnosisJob(SQLModel, table=True):
+    """批量或多模型诊断的状态与结果。"""
+
+    __tablename__ = "diagnosis_job"
+
+    id: str = Field(primary_key=True)
+    kind: str
+    module: str
+    status: str = Field(default="queued", index=True)
+    total: int = 0
+    done: int = 0
+    failed: int = 0
+    result_json: Optional[str] = None
+    error: Optional[str] = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class KeypointStat(SQLModel, table=True):
+    """旧版本累计的雷达数据。只读保留，新的统计写入 ReportKeypoint。"""
 
     __tablename__ = "keypoint_stat"
 

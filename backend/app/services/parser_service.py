@@ -12,15 +12,14 @@ import re
 from typing import Any, Optional
 
 # 选项行形如 "A. xxx" / "A、xxx" / "A) xxx" / "A．xxx"
-_OPTION_RE = re.compile(r"^\s*([A-DＡ-Ｄ])\s*[\.、\)．：:]\s*(.+)$")
-# 正确答案行
-_ANSWER_RE = re.compile(r"(?:正确答案|答案|参考答案)\s*[:：]?\s*([A-DＡ-Ｄ][A-DＡ-Ｄ、,\s]*)")
-_USER_ANSWER_RE = re.compile(r"(?:你的答案|我的答案|用户答案)\s*[:：]?\s*([A-DＡ-Ｄ][A-DＡ-Ｄ、,\s]*)")
-
-
-def _fullwidth_to_half(ch: str) -> str:
-    """把全角字母 Ａ-Ｄ 归一化为半角 A-D。"""
-    return {"Ａ": "A", "Ｂ": "B", "Ｃ": "C", "Ｄ": "D"}.get(ch, ch)
+_OPTION_RE = re.compile(r"^\s*([A-GＡ-Ｇ])\s*[.、)）．：:]\s*(.+)$", re.IGNORECASE)
+# 一次匹配完整标签，避免把“我的答案”的后两字误认作正确答案。
+_ANSWER_RE = re.compile(
+    r"(?P<label>你的答案|我的答案|用户答案|正确答案|参考答案|答案)"
+    r"\s*[:：]?\s*(?P<choices>[A-GＡ-Ｇ][A-GＡ-Ｇ、,，\s]*)",
+    re.IGNORECASE,
+)
+_FULLWIDTH = str.maketrans("ＡＢＣＤＥＦＧ", "ABCDEFG")
 
 
 def parse_text(text: str) -> dict[str, Any]:
@@ -54,19 +53,20 @@ def parse_text(text: str) -> dict[str, Any]:
             continue
 
         # 答案
-        ans_m = _ANSWER_RE.search(stripped)
-        usr_m = _USER_ANSWER_RE.search(stripped)
-        if usr_m:
-            user_answer = _clean_answer(usr_m.group(1))
-            continue
-        if ans_m:
-            correct_answer = _clean_answer(ans_m.group(1))
+        matches = list(_ANSWER_RE.finditer(stripped))
+        if matches:
+            for match in matches:
+                answer = _clean_answer(match["choices"])
+                if match["label"] in ("你的答案", "我的答案", "用户答案"):
+                    user_answer = answer
+                else:
+                    correct_answer = answer
             continue
 
         # 选项
         opt_m = _OPTION_RE.match(stripped)
         if opt_m:
-            key = _fullwidth_to_half(opt_m.group(1))
+            key = _clean_answer(opt_m.group(1))
             options[key] = opt_m.group(2).strip()
             continue
 
@@ -84,10 +84,14 @@ def parse_text(text: str) -> dict[str, Any]:
 
 def _clean_answer(raw: str) -> str:
     """把答案字符串里的分隔符去掉，统一为大写半角，如 'A、C' -> 'AC'。"""
-    chars = [
-        _fullwidth_to_half(c) for c in raw if _fullwidth_to_half(c) in "ABCD"
-    ]
-    return "".join(chars)
+    return "".join(c for c in raw.upper().translate(_FULLWIDTH) if c in "ABCDEFG")
+
+
+def serialize_options(options: Any) -> Optional[str]:
+    """选项在数据库和单题提示词中统一使用字符串，避免重复编码。"""
+    if options is None or isinstance(options, str):
+        return options
+    return json.dumps(options, ensure_ascii=False)
 
 
 def normalize_fenbi(raw: dict[str, Any]) -> dict[str, Any]:
@@ -101,9 +105,7 @@ def normalize_fenbi(raw: dict[str, Any]) -> dict[str, Any]:
                 return raw[k]
         return None
 
-    options = pick("options", "accessories", "choices")
-    if isinstance(options, (list, dict)):
-        options = json.dumps(options, ensure_ascii=False)
+    options = serialize_options(pick("options", "accessories", "choices"))
 
     correct = pick("correct_answer", "correctAnswer", "answer")
     user_ans = pick("user_answer", "userAnswer", "myAnswer")
@@ -126,10 +128,8 @@ def normalize_fenbi(raw: dict[str, Any]) -> dict[str, Any]:
     # 对错判定：插件端可能已算好（拿到了「你的答案」），优先信任；
     # 否则用正确答案与用户答案现场比对。
     raw_is_correct = raw.get("is_correct")
-    if isinstance(raw_is_correct, bool):
-        is_correct = raw_is_correct
-    else:
-        is_correct = _is_correct(correct_str, user_str)
+    if not isinstance(raw_is_correct, bool):
+        raw_is_correct = answers_match(correct_str, user_str)
 
     return {
         "content": str(pick("content", "text", "material") or "").strip(),
@@ -142,11 +142,12 @@ def normalize_fenbi(raw: dict[str, Any]) -> dict[str, Any]:
         # 粉笔直接给出的知识点（细分题型 + keypoints），存入标签，省一次 LLM 猜测
         "knowledge_tag": pick("keypoints", "knowledge_tag", "knowledgePoint"),
         "source": "fenbi",
-        "is_correct": is_correct,
+        "is_correct": raw_is_correct,
     }
 
 
-def _is_correct(correct: Optional[str], user: Optional[str]) -> bool:
+def answers_match(correct: Optional[str], user: Optional[str]) -> bool:
     if not correct or not user:
         return False
-    return _clean_answer(correct) == _clean_answer(user)
+    choices = _clean_answer(correct)
+    return bool(choices) and choices == _clean_answer(user)

@@ -1,216 +1,113 @@
-// content.js —— 注入到粉笔网页面，负责抓取错题数据。
-//
-// 粉笔的练习解析数据主要来自其内部 API（返回 JSON）。前端 SPA 渲染后，
-// 原始接口响应不一定还挂在 DOM 上，因此这里用两条腿走路：
-//   1. 拦截 fetch / XMLHttpRequest，缓存粉笔接口返回的题目 JSON（最可靠）；
-//   2. 兜底：直接从解析页 DOM 里按结构提取。
-//
-// 抓到的数据经 normalize 统一成后端 /api/questions/sync 期望的字段，
-// 通过 window.postMessage 交给页内注入脚本，再由 content script 转存到
-// chrome.storage，popup 点击“同步”时读取并 POST 给后端。
-
+// 主世界负责拦截，当前页只合并题目与报告，后台统一管理各页待同步的练习。
 (function () {
   "use strict";
 
-  // ---- 1. 注入页内 hook 脚本（content script 无法直接改写页面的 fetch）----
-  function injectInterceptor() {
+  const questions = createQuestionMerger();
+  let report;
+  let lastCapture;
+
+  // 保留旧版的动态注入备用入口。injected.js 自身会阻止重复安装。
+  if (document.head || document.documentElement) {
     const script = document.createElement("script");
     script.src = chrome.runtime.getURL("injected.js");
-    script.onload = function () {
-      this.remove();
-    };
+    script.onload = () => script.remove();
     (document.head || document.documentElement).appendChild(script);
   }
 
-  // ---- 2. 接收页内脚本抓到的原始接口数据 ----
-  // 题目（solutions 接口）与报告数据（作答/对错/用时）往往来自两个独立请求、
-  // 先后到达。核心难点：题目有 id(数字) 与 globalId(如 "3_1_houmu") 两个标识，
-  // 报告接口用 globalId 做 key。为避免「用错 key 匹配不上」导致对错回填失败或
-  // 产生幽灵占位记录，这里把两类数据分开存，再按「任一 id 相同」回填。
-  //
-  // capturedMap: 题目记录，key 统一优先用 globalId（其次数字 id、再次 content）。
-  const capturedMap = new Map();
-  // pendingReport: 报告数据，同时用 globalId 与数字 id 双键索引到同一条记录，
-  // 值形如 { user_answer, is_correct, time_spent }。题目到达后按任一 id 取用。
-  const pendingReport = new Map();
-  // 知识点正确率统计：知识点名 -> { questionCount, correctCount, time }
-  // 来自报告接口 subReports 里的知识点树叶子节点，用于弱项雷达图。
-  const keypointStatsMap = new Map();
-
-  // 题目的稳定主键：优先 globalId（与报告接口对齐），其次数字 id，再次题干。
-  function questionKey(item) {
-    if (item.globalId != null && item.globalId !== "") return "g:" + item.globalId;
-    if (item.id != null) return "i:" + item.id;
-    return "c:" + (item.content || "");
+  function practiceTime(payload) {
+    const value = payload.endTime ?? payload.finishTime ?? payload.submitTime;
+    if (!value) return;
+    let date;
+    if (/^(\d{10}|\d{13})$/.test(String(value))) {
+      date = new Date(Number(value) * (String(value).length === 10 ? 1000 : 1));
+    } else if (typeof value === "string" && /(?:Z|[+-]\d\d:?\d\d)$/i.test(value)) {
+      date = new Date(value);
+    }
+    if (date && Number.isFinite(date.getTime())) return date.toISOString();
   }
 
-  window.addEventListener("message", (event) => {
-    if (event.source !== window) return;
-    const msg = event.data;
-    if (!msg || msg.__gk_source !== "fenbi-intercept") return;
-    try {
-      // 诊断：打印每个转发数据的 URL 与顶层结构，定位题目到底藏在哪个字段
-      try {
-        const p = msg.payload;
-        const top = p && typeof p === "object" ? Object.keys(p) : typeof p;
-        const dataKeys =
-          p && p.data && typeof p.data === "object"
-            ? Object.keys(p.data)
-            : null;
-        console.log(
-          "[考公AI][诊断] 收到:",
-          (msg.url || "").split("?")[0],
-          "\n  顶层键:", JSON.stringify(top),
-          dataKeys ? "\n  data键: " + JSON.stringify(dataKeys) : ""
-        );
-      } catch (e) {}
+  function capture(msg) {
+    const payload = unwrap(msg.payload);
+    if (!payload || typeof payload !== "object") return false;
+    const items = extractFromApi(payload);
+    if (items.length) questions.mergeCaptured(items);
 
-      // 一份响应可能是「题目接口」或「报告接口」，也可能两者都有。
-      // 题目：solutions[]；作答字母：极少数接口才有；对错：report 的 userAnswers.status。
-      const items = extractFromApi(msg.url, msg.payload);
-      const answers = extractAnswers(msg.payload);
-      const correctness = extractCorrectness(msg.payload);
-      const times = extractTimes(msg.payload);
-      // 报告接口的 subReports 里有按知识点的正确率树，抽出来做弱项雷达
-      const kpStats = extractKeypointStats(msg.payload);
-      if (kpStats.length) mergeKeypointStats(kpStats);
-      if (
-        items.length ||
-        Object.keys(answers).length ||
-        Object.keys(correctness).length ||
-        Object.keys(times).length
-      ) {
-        mergeCaptured(items, answers, correctness, times);
-      } else if (kpStats.length) {
-        persist();
+    const answers = extractAnswers(payload);
+    const correctness = extractCorrectness(payload);
+    if (Object.keys(correctness).length || Object.keys(answers).length) {
+      const id = payload.reportId ?? payload.userExerciseId ?? payload.exerciseId;
+      // 每次报告给出本次练习的作答快照。重新匹配已抓到的题目，避免串用上次练习的作答。
+      report = {
+        report_id: id == null || id === "" ? undefined : "fenbi:" + id,
+        practiced_at: practiceTime(payload),
+        keypoint_stats: extractKeypointStats(payload),
+        answers,
+        correctness,
+        times: extractTimes(payload),
+        module: toStandardModule(payload.name || payload.title),
+        // 只遍历原始作答表。extractCorrectness 中每题可能同时登记了两种 ID。
+        records: Object.entries(payload.userAnswers || {}).map(([key, row]) => ({
+          key: Array.isArray(payload.userAnswers) ? String(row?.id ?? key) : key,
+          id: row?.id,
+        })),
+      };
+    } else if (!items.length) return false;
+    return persist(false);
+  }
+
+  async function persist(force) {
+    if (!report) return false;
+    const merger = createQuestionMerger();
+    merger.mergeCaptured(questions.list(), report.answers, report.correctness, report.times);
+    const byId = new Map();
+    const attempts = [];
+    const identity = [];
+    for (const { key, id } of report.records) {
+      if (!key.trim()) continue;
+      byId.set(key, key);
+      if (id != null) byId.set(String(id), key);
+      const is_correct = report.correctness[key];
+      const time_spent = report.times[key];
+      const user_answer = report.answers[key];
+      // 仅使用报告字段生成指纹，迟到的题干或模块名不会改变练习 ID。
+      identity.push([key, user_answer, is_correct, time_spent]);
+      if (typeof is_correct === "boolean") {
+        attempts.push({ question_id: key, is_correct, time_spent, module: report.module });
       }
-    } catch (e) {
-      // 解析失败静默忽略，避免污染页面
-      console.debug("[考公AI] 解析接口数据失败", e);
+    }
+    const items = merger.list()
+      .filter((q) => typeof q.is_correct === "boolean")
+      .map((q) => ({ ...q, question_id: byId.get(q.globalId) || byId.get(String(q.id)) }));
+    if (!items.length && !attempts.length) return false;
+    const { report_id, practiced_at, keypoint_stats } = report;
+    const batch = { report_id, practiced_at, items, keypoint_stats, attempts, identity };
+    const signature = JSON.stringify(batch);
+    if (!force && signature === lastCapture) return true;
+    const response = await chrome.runtime.sendMessage({
+      action: "enqueue", batch,
+    });
+    if (!response?.ok) throw new Error(response?.error || "保存练习失败");
+    lastCapture = signature;
+    return true;
+  }
+
+  window.addEventListener("message", async (event) => {
+    if (event.source !== window || event.data?.__gk_source !== "fenbi-intercept") return;
+    try {
+      await capture(event.data);
+    } catch (error) {
+      console.warn("[考公AI] 抓取失败", error.message);
     }
   });
 
-  // 合并题目与报告数据。题目按稳定主键入库；报告数据（作答/对错/用时）
-  // 先并入 pendingReport（双键索引），再统一回填。彻底避免因 id 形式不一致
-  // 产生幽灵占位记录，或对错回填不上。
-  function mergeCaptured(items, answers, correctness, times) {
-    times = times || {};
-
-    // 1) 题目入库（只有「有题干」的才是真题目，占最终计数）
-    for (const it of items) {
-      if (!it.content) continue;
-      const key = questionKey(it);
-      const prev = capturedMap.get(key) || {};
-      capturedMap.set(key, { ...prev, ...it });
-    }
-
-    // 2) 报告数据并入 pendingReport（globalId 与数字 id 都指向同一条）
-    const stash = (id, patch) => {
-      if (id == null || id === "") return;
-      const k = String(id);
-      pendingReport.set(k, { ...(pendingReport.get(k) || {}), ...patch });
-    };
-    for (const [id, letters] of Object.entries(answers)) {
-      stash(id, { user_answer: letters });
-    }
-    for (const [id, isCorrect] of Object.entries(correctness)) {
-      stash(id, { is_correct: isCorrect });
-    }
-    for (const [id, seconds] of Object.entries(times)) {
-      stash(id, { time_spent: seconds });
-    }
-
-    // 3) 把报告数据回填到题目：按题目的 globalId / 数字 id 任一命中即可
-    for (const item of capturedMap.values()) {
-      const rep =
-        (item.globalId != null && pendingReport.get(String(item.globalId))) ||
-        (item.id != null && pendingReport.get(String(item.id))) ||
-        null;
-      if (!rep) continue;
-      if (rep.user_answer != null) item.user_answer = rep.user_answer;
-      if (rep.is_correct != null) item.is_correct = rep.is_correct;
-      if (rep.time_spent != null) item.time_spent = rep.time_spent;
-      // 报告未直接给对错、但有作答与正确答案时，按字母判定
-      recomputeCorrectness(item);
-    }
-
-    persist();
-  }
-
-  // 有正确答案与用户答案时，按字母判定对错（报告接口已直接给 is_correct 时不覆盖）
-  function recomputeCorrectness(item) {
-    if (item.correct_answer && item.user_answer) {
-      item.is_correct = item.correct_answer === item.user_answer;
-    }
-  }
-
-  function persist() {
-    // 只持久化「像样的题目」（有题干的），过滤掉纯作答占位记录
-    const list = [...capturedMap.values()].filter((q) => q.content);
-    const kpStats = [...keypointStatsMap.values()];
-    chrome.storage.local.set({
-      gk_captured: list,
-      gk_keypoint_stats: kpStats,
-      gk_updated: Date.now(),
-    });
-  }
-
-  // ---- 知识点正确率统计（弱项雷达数据源）----
-  // 报告接口的 subReports[].courseReports[].details[] 是一棵知识点树，
-  // 叶子节点（children 为空）是最细的知识点，含 name / questionCount /
-  // correctCount / time。这里深度遍历，只取叶子，避免父子重复计数。
-  function extractKeypointStats(payload) {
-    const out = [];
-    payload = unwrap(payload);
-    if (!payload || typeof payload !== "object") return out;
-
-    const subReports = payload.subReports;
-    if (!Array.isArray(subReports)) return out;
-
-    const walk = (node) => {
-      if (!node || typeof node !== "object") return;
-      const children = node.children;
-      const hasChildren = Array.isArray(children) && children.length > 0;
-      if (hasChildren) {
-        for (const c of children) walk(c);
-      } else if (node.name && typeof node.questionCount === "number") {
-        // 叶子知识点
-        out.push({
-          name: node.name,
-          question_count: node.questionCount,
-          correct_count: node.correctCount || 0,
-          time: typeof node.time === "number" ? node.time : null,
-        });
-      }
-    };
-
-    for (const sr of subReports) {
-      const courseReports = sr && sr.courseReports;
-      if (!Array.isArray(courseReports)) continue;
-      for (const cr of courseReports) {
-        if (cr && Array.isArray(cr.details)) {
-          for (const d of cr.details) walk(d);
-        }
-      }
-    }
-    return out;
-  }
-
-  // 按知识点名累加（同一知识点可能出现在多次练习里）
-  function mergeKeypointStats(stats) {
-    for (const s of stats) {
-      const prev = keypointStatsMap.get(s.name) || {
-        name: s.name,
-        question_count: 0,
-        correct_count: 0,
-        time: 0,
-      };
-      prev.question_count += s.question_count;
-      prev.correct_count += s.correct_count;
-      if (typeof s.time === "number") prev.time += s.time;
-      keypointStatsMap.set(s.name, prev);
-    }
-  }
+  chrome.runtime.onMessage.addListener((req, _sender, respond) => {
+    if (req.action !== "collect") return;
+    persist(true).then(
+      (ok) => respond({ ok }),
+      (error) => respond({ ok: false, error: error.message })
+    );
+    return true;
+  });
 
   // ---- 从粉笔接口 JSON 中抽取题目 ----
   // 基于粉笔解析页 solutions 接口的真实结构编写（见 backend/tests/fenbi_sample.json）：
@@ -221,7 +118,7 @@
   //                    keypoints:[{name}], correctAnswer:{choice:"2", type:201} } ],
   //     userAnswers: {...}   // 「你的答案」通常来自另一份 report/answers 接口，见下
   //   }
-  function extractFromApi(url, payload) {
+  function extractFromApi(payload) {
     const results = [];
     if (!payload) return results;
     // 粉笔部分接口外层包了 {code, data, msg}，先拆壳
@@ -242,16 +139,10 @@
     }
     if (!Array.isArray(solutions)) return results;
 
-    // 「你的答案」：解析接口本身通常不含，但个别接口题目与作答同在一份 payload。
-    // 这里先就地抽一次，跨接口的作答由 content.js 的 mergeCaptured 按 id 回填。
-    const answerMap = extractAnswers(payload);
-
     for (const q of solutions) {
       if (!q || typeof q !== "object") continue;
       const content = stripHtml(q.content || "");
       if (!content) continue;
-
-      const ua = answerMap[q.id] ?? answerMap[q.globalId];
 
       const { module, subType } = guessModule(exerciseName, q);
       // 细分题型（逻辑填空等）并入知识点，避免归到六大模块后丢失
@@ -268,7 +159,6 @@
         content,
         options: normalizeOptions(q.accessories),
         correct_answer: choiceToLetters(q.correctAnswer),
-        user_answer: ua ?? null,
         explanation: stripHtml(q.solution || q.explanation || ""),
         // keypoints：细分题型 + 粉笔原始知识点，「、」分隔
         keypoints,
@@ -335,8 +225,8 @@
       if (!v || typeof v !== "object") continue;
       const t = v.time;
       if (typeof t === "number" && t >= 0) {
-        map[gid] = t;
-        if (v.id != null) map[v.id] = t;
+        map[gid] = Math.round(t);
+        if (v.id != null) map[v.id] = Math.round(t);
       }
     }
     return map;
@@ -384,23 +274,6 @@
     return stats;
   }
 
-  // 把新抓到的知识点统计并入全局（同名累加做对/总数，跨练习累积）
-  function mergeKeypointStats(stats) {
-    for (const s of stats) {
-      if (!s.name) continue;
-      const prev = keypointStatsMap.get(s.name) || {
-        name: s.name,
-        question_count: 0,
-        correct_count: 0,
-        time: 0,
-      };
-      prev.question_count += s.question_count || 0;
-      prev.correct_count += s.correct_count || 0;
-      if (typeof s.time === "number") prev.time += s.time;
-      keypointStatsMap.set(s.name, prev);
-    }
-  }
-
   // 剥掉粉笔常见的 { code, data, msg } 外壳，返回真正的数据体。
   function unwrap(payload) {
     if (
@@ -417,7 +290,6 @@
   // 从报告接口提取 id/globalId -> 是否做对 的映射。
   // 报告的 userAnswers 每项形如 { key, id, status, scoreRate }：
   //   status===1 且 scoreRate>=1 视为做对；status===-1 视为做错。
-  // 注意：这里只给对错，不含具体作答选项（粉笔该接口未提供）。
   function extractCorrectness(payload) {
     const map = {};
     payload = unwrap(payload);
@@ -429,6 +301,7 @@
     for (const [gid, v] of Object.entries(ua)) {
       if (!v || typeof v !== "object") continue;
       if (!("status" in v) && !("scoreRate" in v)) continue;
+      if (v.status !== 1 && v.status !== -1 && typeof v.scoreRate !== "number") continue;
       const correct =
         v.status === 1 || (typeof v.scoreRate === "number" && v.scoreRate >= 1);
       // 用 globalId（key）与数字 id 都登记，便于跨接口匹配
@@ -529,31 +402,6 @@
       .join("");
   }
 
-  // ---- 3. DOM 兜底抓取（当接口拦截没拿到时）----
-  function scrapeDom() {
-    const results = [];
-    // 粉笔解析页每道题通常在 .solution-item / .question 容器里
-    const nodes = document.querySelectorAll(
-      ".solution-item, .question-item, [class*='solution']"
-    );
-    nodes.forEach((node) => {
-      const contentEl = node.querySelector(
-        "[class*='content'], .question-content, .stem"
-      );
-      const content = contentEl ? stripHtml(contentEl.innerHTML) : "";
-      if (!content) return;
-      const explEl = node.querySelector(
-        "[class*='explain'], [class*='analysis'], .solution-content"
-      );
-      results.push({
-        content,
-        explanation: explEl ? stripHtml(explEl.innerHTML) : null,
-        source: "fenbi",
-      });
-    });
-    return results;
-  }
-
   function stripHtml(html) {
     if (!html) return "";
     var s = String(html);
@@ -571,26 +419,5 @@
     // 剥离其余标签（保留 tex img）
     s = s.replace(/<(?!img\b)[^>]+>/gi, "");
     return s.replace(/[ \t\r\n]+/g, " ").trim();
-  }
-
-  // ---- 4. 响应 popup 的抓取请求 ----
-  chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
-    if (req.action === "collect") {
-      // 只用接口拦截结果。DOM 兜底(scrapeDom)在报告页会抓进统计文字当假题，
-      // 弊大于利，已停用；题目一律从 static/solution 接口的 JSON 解析。
-      const items = [...capturedMap.values()].filter((q) => q.content);
-      const keypointStats = [...keypointStatsMap.values()];
-      sendResponse({ ok: true, items, keypointStats });
-    }
-    return true;
-  });
-
-  // 注意：拦截脚本 injected.js 现在由 manifest 以 MAIN world + document_start
-  // 直接注入（同步就位，能拦到页面最早的请求），不再需要这里动态插入。
-  // 保留 injectInterceptor 作为兜底：万一 MAIN world 注入失败，仍尝试动态插入一次。
-  if (typeof injectInterceptor === "function") {
-    try {
-      injectInterceptor();
-    } catch (e) {}
   }
 })();

@@ -115,13 +115,14 @@
     <p class="sub">在粉笔练习解析页抓取错题并同步到本地错题本</p>
 
     <div class="row">
-      <span>已捕获题目</span>
+      <span>待同步作答</span>
       <span class="val" id="count">0</span>
     </div>
     <div class="row">
       <span>其中错题</span>
       <span class="val wrong" id="wrongCount">0</span>
     </div>
+    <div class="sub" id="missing"></div>
     <div class="row">
       <span>最近更新</span>
       <span class="val" id="updated">—</span>
@@ -136,7 +137,7 @@
 
     <div class="check">
       <input id="wrongOnly" type="checkbox" checked />
-      <label for="wrongOnly" style="margin: 0">只同步错题（需已抓到练习报告）</label>
+      <label for="wrongOnly" style="margin: 0">仅保存错题详情，统计全部已判定作答</label>
     </div>
 
     <div class="check">
@@ -144,8 +145,8 @@
       <label for="autoDiag" style="margin: 0">同步后自动 AI 诊断错题</label>
     </div>
 
-    <button id="sync">同步至 AI 错题本</button>
-    <div class="status" id="status"></div>
+    <button id="sync" disabled>同步至 AI 错题本</button>
+    <div class="status" id="status" role="status"></div>
 
     <script src="popup.js"></script>
   </body>
